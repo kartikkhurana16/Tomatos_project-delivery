@@ -1,77 +1,161 @@
 # Food Delivery Backend
 
-Node.js 20+, Express 5, JavaScript ES Modules (no TypeScript). Dependencies: express, zod,
-jsonwebtoken, dotenv, cors. Dev: nodemon.
+Node.js 20+, Express 5, JavaScript ES Modules (no TypeScript).
+Dependencies: express, zod, jsonwebtoken, dotenv, cors, @prisma/client@6, ioredis, bcrypt.
+Dev: nodemon, prisma@6. PostgreSQL (Supabase) via Prisma, Redis (Upstash, TLS) via ioredis.
 Testing is done manually with Postman (no automated test suite).
 
-Current state: **foundation only**. No features, no database, no business endpoints.
+Current state: **Step 2 done** — databases connected; authentication for CUSTOMER and ADMIN
+(access tokens, refresh tokens, Redis sessions, password reset); profile routes.
 
 ## Commands
 
 ```bash
-npm install     # install dependencies
-npm run dev     # start with nodemon (auto-restart)
-npm start       # start normally
+npm install            # install dependencies (also generates the Prisma client)
+npm run dev            # start with nodemon (auto-restart)
+npm start              # start normally
+npm run create-admin   # create the first admin from ADMIN_EMAIL / ADMIN_PASSWORD in .env
+npx prisma migrate deploy   # apply pending migrations (never resets data)
+npx prisma generate         # regenerate the Prisma client after schema changes
 ```
+
+Database safety: never reset the database, drop data or run `prisma migrate reset` /
+`db push --force-reset` without asking the user. If a migration wants a reset, stop and ask.
 
 ## Folder structure
 
 ```
+prisma/
+  schema.prisma          Customer and Admin models (one table each)
+  migrations/            SQL migrations (applied with migrate deploy)
+scripts/
+  create-admin.js        one-off: create the first ADMIN account
 src/
-  controllers/   HTTP request/response handling           (empty)
-  services/      business logic                           (empty)
-  models/        database queries / data operations       (empty)
-  routes/        endpoint definitions                     (empty)
-  validators/    reusable Zod schemas                     (empty)
-  db/            database connections                     (empty)
-  middleware/
-    jwt.js           signToken(payload), verifyToken(token)
-    authenticate.js  Bearer token -> req.user
-    requireRole.js   requireRole(...roles), ROLES
-    validate.js      validate({ body, params, query }) -> req.validated
-  config/env.js      validated environment config (dotenv + Zod)
+  config/
+    env.js               validated environment config (dotenv + Zod)
+    db.js                the one shared Prisma client
+    redis.js             the one shared ioredis client (TLS, auto-reconnect, fail-fast)
+  controllers/
+    user.controller.js   CUSTOMER handlers: signup, login, refresh, logout, forgot/reset password, getMe, updateMe
+    admin.controller.js  ADMIN handlers: the same set + listCustomers
+  models/
+    user.model.js        Prisma queries for the customers table
+    admin.model.js       Prisma queries for the admins table
+  routes/
+    user.routes.js       /api/users  (CUSTOMER)
+    admin.routes.js      /api/admin  (ADMIN)
+  services/
+    auth.service.js      shared signup, login, refresh, logout, forgot/reset password (role passed in)
+    user.service.js      role -> model map (accountModel), profile read/update, customer list
+    token.service.js     ALL JWT, session, refresh/reset token and auth Redis code
+  middlewares/
+    auth.middleware.js     authenticate, requireRole(...roles)
+    validate.middleware.js validate({ body, params, query }) -> req.validated
+    error.middleware.js    notFoundHandler, errorHandler
+  validators/
+    auth.validator.js    signup/login/refresh/forgot/reset schemas, email/password/name rules
+    user.validator.js    profile update and list-query schemas
   utils/
-    ApiError.js      ApiError class + notFoundHandler + errorHandler
-    ApiResponse.js   ApiResponse class for success responses
-  app.js             builds and exports the Express app (does not listen)
-  index.js           starts the HTTP server, handles shutdown
+    ApiError.js          ApiError class + helpers
+    ApiResponse.js       ApiResponse class for success responses
+  app.js                 builds the Express app (does not listen)
+  server.js              connects Postgres, then Redis, starts HTTP, graceful shutdown
 ```
 
 ## Architecture and request flow
 
 ```
-Routes -> Middleware -> Controllers -> Services -> Models -> Database
+Routes -> Middlewares -> Controllers -> Services -> Models -> PostgreSQL
+                                           \-> token.service -> Redis
 ```
 
 | Layer       | Responsibility                                                         |
 |-------------|------------------------------------------------------------------------|
-| Routes      | Define endpoints; wire middleware to controllers. No logic.            |
-| Middleware  | Authentication, authorization, request validation.                     |
+| Routes      | Define endpoints; wire middlewares to controllers. No logic.           |
+| Middlewares | Authentication, authorization, request validation, error handling.     |
 | Controllers | Read `req.validated` / `req.user`, call a service, send `ApiResponse`. |
 | Services    | Business logic. Throw `ApiError`. Know nothing about `req`/`res`.      |
-| Models      | Database queries only. No business rules.                              |
+| Models      | Prisma queries only, one file per account table. No business rules. Never return `passwordHash` except the `find...WithPasswordByEmail` functions (login only). |
 | Validators  | Reusable Zod schemas used with `validate()`.                           |
-| DB          | Database connection setup.                                             |
+| Config      | env, Prisma client, Redis client.                                      |
 
 Each layer only calls the layer directly below it. Do not mix responsibilities.
 
-Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> **API routes** ->
-404 handler -> error handler (always last).
+Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/users`, `/api/admin`
+-> 404 handler -> error handler (always last).
 
-## Authentication and authorization
+Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
+keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Redis.
 
-- Token is read **only** from `Authorization: Bearer <token>`. No cookies.
-- JWTs are HS256 only, signed with `JWT_SECRET`, expire after `JWT_EXPIRES_IN`.
-- Payload: `{ id: string, role: "CUSTOMER" | "RESTAURANT" | "RIDER" | "ADMIN" }`.
-  `signToken` refuses invalid payloads; `verifyToken` rejects tokens whose claims are invalid.
-- `authenticate` sets `req.user = { id, role }`. Any failure -> 401 (`UNAUTHORIZED`).
-- `requireRole("CUSTOMER", "ADMIN")` runs **after** `authenticate`. Wrong role -> 403
-  (`FORBIDDEN`). It never verifies tokens itself.
+## Where data lives
 
-```js
-router.get("/orders/:id", authenticate, requireRole("CUSTOMER", "ADMIN"),
-  validate({ params: orderIdSchema }), getOrder);
-```
+- **PostgreSQL** (permanent): one table per account type, same columns —
+  `customers` and `admins`: id (uuid), name, email (unique per table, lowercase),
+  passwordHash (bcrypt, 12 rounds), createdAt, updatedAt. There is no role column: the table
+  is the role, and services add `role` to API responses. The same email may exist as both a
+  customer and an admin; they are separate accounts with separate passwords.
+  Riders and restaurants will get their own tables and model files later.
+- **Redis** (temporary, every key expires): sessions, refresh-token hashes, reset-token hashes.
+- Never put passwords, password hashes, or raw refresh/reset tokens in Redis.
+
+## Route groups
+
+Each group has its own controller (`user.controller.js`, `admin.controller.js`) that defines
+its handlers and passes its role to the shared `auth.service.js` / `user.service.js`. Those
+services pick the right model with `accountModel(role)`. To add riders later: `rider.model.js`,
+one entry in `ACCOUNT_MODELS` (user.service.js), `rider.controller.js`, `rider.routes.js`.
+
+| Route                         | `/api/users` (CUSTOMER)           | `/api/admin` (ADMIN)                  |
+|-------------------------------|-----------------------------------|---------------------------------------|
+| POST `/signup`                | public; 201 `{user, accessToken, refreshToken}` | ADMIN login required; 201 `{user}` |
+| POST `/login`                 | public; 200 `{user, accessToken, refreshToken}` | same, ADMIN accounts only |
+| POST `/refresh`               | public; body `{refreshToken}`; 200 `{accessToken, refreshToken}` | same |
+| POST `/logout`                | login with group role; 204        | same                                  |
+| POST `/forgot-password`       | public; body `{email}`; always same 200 message | same            |
+| POST `/reset-password`        | public; body `{resetToken, newPassword}`; 200 | same              |
+| GET / PATCH `/me`             | CUSTOMER; PATCH `{name}` only     | ADMIN; PATCH `{name}` only            |
+| GET `/users?page=&limit=`     | —                                 | ADMIN; customers, paginated (limit ≤ 100) |
+
+Rules:
+- signup always sets the group's role; any `role` in the body is ignored. Duplicate email -> 409
+  (enforced by the unique index, so simultaneous requests are safe). Customer signup checks
+  Redis first so no account is created that cannot log in.
+- login: looks only in the group's table. Wrong email, wrong password, or an account from
+  another table all give the same 401 message.
+- Passwords: 8–72 **bytes** (bcrypt limit). Emails trimmed + lowercased.
+
+## Tokens and sessions (`token.service.js`)
+
+- Every signup (customer) and every login creates a new session with a random `sessionId`
+  (UUID), so one account can be logged in on several devices.
+- **Access token**: JWT, HS256 only, `{ id, role, sessionId }`, lifetime `ACCESS_TOKEN_MINUTES`.
+- **Refresh token**: not a JWT. `<sessionId>.<32 random bytes base64url>`. Only its SHA-256 is stored.
+- **authenticate**: Bearer header -> verify JWT -> ONE Redis `HMGET` confirming the session
+  exists and matches `id` + `role` -> `req.user = { id, role, sessionId }`. Never queries
+  PostgreSQL. Ended session -> 401. Redis down -> 503.
+- **requireRole(...roles)**: after `authenticate`. No user -> 401, wrong role -> 403.
+- **Refresh**: one Lua script compares the stored hash and saves the new one atomically and
+  restarts the session TTL. Wrong role -> 401, session untouched. Old/wrong token for an
+  existing session -> session deleted, 401 (reuse detection).
+- **Logout**: deletes the current session (both its tokens stop working).
+- **Reset token**: 32 random bytes base64url; only its SHA-256 in Redis for 15 minutes, linked to
+  userId + role. A newer request replaces the older token. Consumed with `GETDEL` (works once).
+  Reset saves the new password hash, then deletes all of the account's sessions.
+  No email service yet: in `NODE_ENV=development` the token is printed to the server console;
+  otherwise only "email not configured" is logged. Never returned in an API response.
+
+### Redis keys (all expire)
+
+| Key                              | Type   | Contents                          | TTL                  |
+|----------------------------------|--------|-----------------------------------|----------------------|
+| `auth:session:<sessionId>`       | hash   | `userId`, `role`, `refreshHash`   | `REFRESH_TOKEN_DAYS` (restarted on refresh) |
+| `auth:user-sessions:<userId>`    | set    | the account's sessionIds          | `REFRESH_TOKEN_DAYS` |
+| `auth:reset:<sha256(token)>`     | string | JSON `{ userId, role }`           | 15 min               |
+| `auth:reset-user:<userId>`       | string | hash of the latest reset token    | 15 min               |
+
+Redis client (`config/redis.js`): TLS for `rediss://`, offline queue disabled, 2 s command
+timeout, reconnects forever with backoff. All auth Redis calls go through `withRedis()` in
+`token.service.js`, which turns connection failures into a fast 503.
 
 ## Validation
 
@@ -82,8 +166,8 @@ router.get("/orders/:id", authenticate, requireRole("CUSTOMER", "ADMIN"),
 
 ## Error handling
 
-- Middleware and services `throw` an `ApiError`. They never send error responses.
-  Use helpers: `ApiError.badRequest / unauthorized / forbidden / notFound / conflict(message, details?)`.
+- Middlewares and services `throw` an `ApiError`. They never send error responses.
+  Helpers: `badRequest / unauthorized / forbidden / notFound / conflict / serviceUnavailable`.
 - Express 5 forwards rejected promises automatically. **Do not** add an `asyncHandler`.
 - Every error response looks like:
 
@@ -92,15 +176,16 @@ router.get("/orders/:id", authenticate, requireRole("CUSTOMER", "ADMIN"),
 ```
 
 - `details` only when present. Never stack traces or internal messages.
-- Unknown errors -> 500 `INTERNAL_SERVER_ERROR` with a generic message, logged via `console.error`.
+- Unknown errors -> 500 `INTERNAL_SERVER_ERROR` (generic message, logged with `console.error`).
 - Invalid JSON -> 400 `INVALID_JSON`. Unknown route -> 404 `NOT_FOUND`.
-- Never log passwords, tokens, secrets, request headers or request bodies.
+- Database unreachable (Prisma P1001 etc.) or Redis down -> 503 `SERVICE_UNAVAILABLE`.
+- Never log passwords, password hashes, tokens, secrets, connection URLs, request headers or bodies.
 
 ## Success responses
 
 ```js
-new ApiResponse(200, user).send(res);
-new ApiResponse(201, order).send(res);
+new ApiResponse(200, data).send(res);
+new ApiResponse(201, data).send(res);
 new ApiResponse(204, null).send(res);   // no body
 ```
 
@@ -110,22 +195,26 @@ Data is sent directly as JSON. No `{ success, data }` wrappers. Only 200, 201, 2
 
 Validated at startup in `src/config/env.js`; the process exits with a clear message if invalid.
 Secret values are never printed. Import config with `import { env } from "./config/env.js"`;
-do not read `process.env` elsewhere.
+do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_*).
 
-| Variable       | Rule                           |
-|----------------|--------------------------------|
-| PORT           | default `3000`                 |
-| NODE_ENV       | `development` / `production` / `test`, default `development` |
-| JWT_SECRET     | required, at least 32 chars    |
-| JWT_EXPIRES_IN | default `1d`                   |
-| CORS_ORIGIN    | default `http://localhost:5173`|
+| Variable             | Rule                                   |
+|----------------------|----------------------------------------|
+| PORT                 | default `3000`                         |
+| NODE_ENV             | `development` / `production` / `test`, default `development` |
+| DATABASE_URL         | required                               |
+| REDIS_URL            | required (`rediss://` for TLS)         |
+| JWT_SECRET           | required, at least 32 chars            |
+| ACCESS_TOKEN_MINUTES | default `90`                           |
+| REFRESH_TOKEN_DAYS   | default `7`                            |
+| CORS_ORIGIN          | default `http://localhost:5173`        |
+| ADMIN_NAME / ADMIN_EMAIL / ADMIN_PASSWORD | only for `npm run create-admin` |
 
 `.env` is local only and git-ignored. `.env.example` holds placeholders only.
 
 ## Coding conventions
 
 - ES Modules, always include the `.js` extension in relative imports.
-- Named exports for middleware and utilities; `app.js` default-exports the app.
+- Named exports for middlewares, services and utilities; `app.js` and routers default-export.
 - Keep functions small and plain. No classes except `ApiError` and `ApiResponse`.
 - Do not add automated tests or testing libraries; endpoints are checked manually with Postman.
 - Never add test-only or debug routes to `app.js`.
@@ -139,9 +228,9 @@ do not read `process.env` elsewhere.
 5. Never commit `.env`.
 6. Avoid unnecessary dependencies and abstractions.
 7. Maintain the existing architecture when extending the project.
+8. Never reset the database or delete data without asking.
 
-## Reserved for later steps (do not create yet)
+## Not built yet
 
-`prisma/schema.prisma`, `src/db/prisma.js`, `src/db/redis.js`, `worker.js`, user/admin feature
-files, signup/login/logout, password hashing, orders, payments, dispatch, restaurant and food
-management.
+Rider and restaurant auth, email delivery, rate limiting, orders, payments, dispatch,
+restaurant and food management, background workers.

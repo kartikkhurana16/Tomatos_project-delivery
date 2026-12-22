@@ -4,10 +4,13 @@ import { z } from "zod";
 export const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
+  DATABASE_URL: z.string({ error: "DATABASE_URL is required" }).min(1, "DATABASE_URL is required"),
+  REDIS_URL: z.string({ error: "REDIS_URL is required" }).min(1, "REDIS_URL is required"),
   JWT_SECRET: z
     .string({ error: "JWT_SECRET is required" })
     .min(32, "JWT_SECRET must be at least 32 characters long"),
-  JWT_EXPIRES_IN: z.string().min(1).default("1d"),
+  ACCESS_TOKEN_MINUTES: z.coerce.number().int().positive().default(90),
+  REFRESH_TOKEN_DAYS: z.coerce.number().int().positive().default(7),
   CORS_ORIGIN: z.string().min(1).default("http://localhost:5173"),
 });
 

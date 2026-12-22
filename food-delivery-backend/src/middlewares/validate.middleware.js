@@ -8,7 +8,7 @@ const SOURCES = ["body", "params", "query"];
  * req.body / req.params / req.query are left untouched (req.query is read-only
  * in Express 5).
  *
- * Usage: validate({ body: createSchema })
+ * Usage: validate({ body: loginSchema })
  *        validate({ params: idSchema, query: listSchema })
  */
 export function validate(schemas) {
