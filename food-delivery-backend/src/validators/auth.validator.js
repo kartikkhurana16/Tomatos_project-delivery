@@ -54,7 +54,7 @@ export const phoneSchema = z
   .transform((value) => value.replace(/[\s()-]/g, ""))
   .pipe(z.string().regex(/^\+?[0-9]{10,15}$/, "Phone must be 10–15 digits, optionally starting with +"));
 
-const coordinate = (label, limit) =>
+export const coordinate = (label, limit) =>
   z
     .number({ error: `${label} must be a number` })
     .min(-limit, `${label} must be between -${limit} and ${limit}`)

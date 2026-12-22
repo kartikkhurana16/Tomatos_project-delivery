@@ -5,7 +5,8 @@ Dependencies: express, zod, jsonwebtoken, dotenv, cors, @prisma/client@6, ioredi
 Dev: nodemon, prisma@6. PostgreSQL (Supabase) via Prisma, Redis (Upstash, TLS) via ioredis.
 Testing is done manually with Postman (no automated test suite).
 
-Current state: **Step 3 done** — databases connected; authentication for CUSTOMER, ADMIN,
+Current state: **Step 3 done**, plus orders (create with idempotency, view, restaurant list) —
+databases connected; authentication for CUSTOMER, ADMIN,
 RESTAURANT and RIDER (access tokens, refresh tokens, Redis sessions, password reset);
 profile routes for CUSTOMER and ADMIN.
 
@@ -27,7 +28,7 @@ Database safety: never reset the database, drop data or run `prisma migrate rese
 
 ```
 prisma/
-  schema.prisma          Customer, Admin, Restaurant, DeliveryBoy models (one table each)
+  schema.prisma          Customer, Admin, Restaurant, DeliveryBoy (one table each), Order, PaymentEvent
   migrations/            SQL migrations (applied with migrate deploy)
 scripts/
   create-admin.js        one-off: create the first ADMIN account
@@ -42,30 +43,36 @@ src/
     admin.controller.js  ADMIN handlers: the same set + listCustomers
     restaurant.controller.js  RESTAURANT handlers: signup, login, refresh, logout, forgot/reset password
     rider.controller.js  RIDER handlers: the same auth set
+    order.controller.js  /api/orders handlers: createOrder, getOrder
   models/
     user.model.js        Prisma queries for the customers table
     admin.model.js       Prisma queries for the admins table
     restaurant.model.js  Prisma queries for the restaurants table
     delivery-boy.model.js Prisma queries for the delivery_boys table (role RIDER)
+    order.model.js       Prisma queries for the orders table (never returns requestHash/idempotencyKey,
+                         except findOrderByCustomerAndKey -> requestHash, for the idempotency check)
   routes/
     user.routes.js       /api/users  (CUSTOMER)
     admin.routes.js      /api/admin  (ADMIN)
     restaurant.routes.js /api/restaurants (RESTAURANT)
     rider.routes.js      /api/riders (RIDER)
+    order.routes.js      /api/orders
   services/
     auth.service.js      shared signup, login, refresh, logout, forgot/reset password (role passed in)
     user.service.js      role -> model map (accountModel), profile read/update, customer list
+    order.service.js     order creation (server total, idempotency), view access, restaurant list
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
   stores/
     store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
   middlewares/
     auth.middleware.js     authenticate, requireRole(...roles)
-    validate.middleware.js validate({ body, params, query }) -> req.validated
+    validate.middleware.js validate({ body, params, query, headers }) -> req.validated
     error.middleware.js    notFoundHandler, errorHandler
   validators/
     auth.validator.js    signup/login/refresh/forgot/reset schemas, email/password/name rules
     user.validator.js    profile update and list-query schemas
+    order.validator.js   Idempotency-Key header, create-order body, order id, restaurant list query
   utils/
     ApiError.js          ApiError class + helpers
     ApiResponse.js       ApiResponse class for success responses
@@ -93,8 +100,8 @@ Routes -> Middlewares -> Controllers -> Services -> Models -> PostgreSQL
 
 Each layer only calls the layer directly below it. Do not mix responsibilities.
 
-Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/users`, `/api/admin`
--> 404 handler -> error handler (always last).
+Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/users`, `/api/admin`,
+`/api/restaurants`, `/api/riders`, `/api/orders` -> 404 handler -> error handler (always last).
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
 keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Redis.
@@ -109,7 +116,18 @@ keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Re
   `restaurants` (RESTAURANT) adds phone, address, lat, lng (double), description?, isActive.
   `delivery_boys` (RIDER, Prisma model `DeliveryBoy`) adds phone, vehicleNumber?,
   capacity (int, default 2), isActive. isActive defaults to true.
-  Migrations are additive: generate SQL with `prisma migrate diff --from-schema-datasource
+- `orders` (model `Order`): customerId, restaurantId, riderId? (FKs, ON DELETE RESTRICT),
+  status (enum `OrderStatus`: PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED;
+  default PLACED), paymentStatus (enum `PaymentStatus`: PENDING, PAID, REFUNDED; default
+  PENDING), items (JSONB), total (int, paise), pickup/delivery address + lat/lng (copied onto
+  the order), idempotencyKey + requestHash (unique per `(customerId, idempotencyKey)`),
+  acceptedAt/readyAt/pickedUpAt/deliveredAt/cancelledAt (nullable). Indexes:
+  `(restaurantId, status)`, `(riderId, status)`, `status`, `paymentStatus`; the unique index
+  covers customerId.
+- `payment_events` (model `PaymentEvent`): id = the provider's event id (text primary key, so a
+  repeated webhook cannot be stored twice), orderId (FK, RESTRICT, indexed), type, amount (paise).
+  No routes write payment_events yet.
+- Migrations are additive: generate SQL with `prisma migrate diff --from-schema-datasource
   ... --to-schema-datamodel ... --script`, review it, save it as a new migration folder, then
   `migrate deploy`. Avoid `migrate dev` (it can offer a reset).
 - **Redis** (temporary, every key expires): sessions, refresh-token hashes, reset-token hashes.
@@ -122,10 +140,12 @@ its handlers and passes its role to the shared `auth.service.js` / `user.service
 services pick the right model with `accountModel(role)`. A new account type = a model file,
 one entry in `ACCOUNT_MODELS` (user.service.js, with `checksActive`), a controller and routes.
 
-`/api/restaurants` (RESTAURANT) and `/api/riders` (RIDER) have the six auth routes only
+`/api/restaurants` (RESTAURANT) and `/api/riders` (RIDER) have the six auth routes
 (signup, login, refresh, logout, forgot/reset password), same responses as `/api/users`, no
 `/me`. Signup is public and returns tokens; restaurant body `{name, email, password, phone,
 address, lat, lng, description?}`, rider body `{name, email, password, phone, vehicleNumber?}`.
+`/api/restaurants` also has GET `/me/orders` (RESTAURANT): its own orders, newest first,
+`?status=&page=&limit=` (limit ≤ 100), 200 `{orders, pagination}`.
 
 | Route                         | `/api/users` (CUSTOMER)           | `/api/admin` (ADMIN)                  |
 |-------------------------------|-----------------------------------|---------------------------------------|
@@ -150,6 +170,24 @@ Rules:
 - Phone: 10–15 digits, optional leading +, spaces/dashes/brackets removed. lat −90..90,
   lng −180..180 (JSON numbers).
 - Passwords: 8–72 **bytes** (bcrypt limit). Emails trimmed + lowercased.
+
+### Orders (`/api/orders`)
+
+- POST `/` — CUSTOMER. Header `Idempotency-Key` (1–255 visible ASCII) required, else 400.
+  Body `{restaurantId, items: [{name, quantity, unitPrice}], deliveryAddress, deliveryLat,
+  deliveryLng}`. Any other field (total, status, pickup*, ...) is stripped. There is no menu
+  table yet, so unit prices come from the client; the server always computes
+  `lineTotal = quantity × unitPrice` and `total` (cap 100,000,000 paise) and never reads a
+  client total. Pickup address/lat/lng are copied from the restaurant row. Unknown restaurant
+  -> 404, inactive -> 409. New order -> 201 `{order}`.
+- Idempotency: `requestHash` = SHA-256 of the validated body in a fixed key order (JSON key
+  order does not matter). The existing (customerId, key) order is looked up first: same hash
+  -> 200 `{order}` (the original) + header `Idempotent-Replayed: true`; different hash -> 409.
+  Simultaneous requests: the unique index rejects the loser's insert (P2002); it re-reads the
+  winner and answers the same way. Keys are per customer.
+- GET `/:id` — the order's customer, its restaurant, its assigned rider, or any admin.
+  Anyone else gets 404 (same as a missing order, so ids cannot be probed). 200 `{order}`.
+- `validate()` also accepts `headers` (lowercase keys) -> `req.validated.headers`.
 
 ## Tokens and sessions (`token.service.js`)
 
@@ -211,8 +249,8 @@ forever with backoff. `withRedis()` turns connection failures into a fast 503.
 
 ## Validation
 
-- `validate({ body?, params?, query? })` with Zod schemas.
-- Parsed data goes to `req.validated = { body, params, query }` (unused parts are `{}`).
+- `validate({ body?, params?, query?, headers? })` with Zod schemas (header keys lowercase).
+- Parsed data goes to `req.validated = { body, params, query, headers }` (unused parts are `{}`).
 - Never overwrite `req.query` (read-only in Express 5). Controllers read `req.validated`.
 - Failure -> 400 `BAD_REQUEST` with `details.issues: [{ source, path, message }]`.
 
@@ -285,5 +323,5 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 
 ## Not built yet
 
-Rider and restaurant auth, email delivery, rate limiting, orders, payments, dispatch,
-restaurant and food management, background workers.
+Email delivery, rate limiting, order status changes (accept/ready/pickup/deliver/cancel),
+rider assignment, payments, dispatch, restaurant and food management (menu), background workers.

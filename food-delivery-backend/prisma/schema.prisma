@@ -16,6 +16,7 @@ model Customer {
   passwordHash String
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  orders       Order[]
 
   @@index([createdAt])
   @@map("customers")
@@ -45,6 +46,7 @@ model Restaurant {
   isActive     Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  orders       Order[]
 
   @@map("restaurants")
 }
@@ -60,6 +62,81 @@ model DeliveryBoy {
   isActive      Boolean  @default(true)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+  orders        Order[]
 
   @@map("delivery_boys")
+}
+
+// ---- Orders ----------------------------------------------------------------
+
+enum OrderStatus {
+  PLACED
+  ACCEPTED
+  READY
+  PICKED_UP
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  REFUNDED
+}
+
+// Money is in paise (integer). Pickup/delivery details are copied onto the order
+// so later changes to a restaurant's address do not change past orders.
+model Order {
+  id              String        @id @default(uuid()) @db.Uuid
+  customerId      String        @db.Uuid
+  restaurantId    String        @db.Uuid
+  riderId         String?       @db.Uuid
+  status          OrderStatus   @default(PLACED)
+  paymentStatus   PaymentStatus @default(PENDING)
+  items           Json
+  total           Int
+  pickupAddress   String
+  pickupLat       Float
+  pickupLng       Float
+  deliveryAddress String
+  deliveryLat     Float
+  deliveryLng     Float
+  idempotencyKey  String
+  requestHash     String
+  acceptedAt      DateTime?
+  readyAt         DateTime?
+  pickedUpAt      DateTime?
+  deliveredAt     DateTime?
+  cancelledAt     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  // Restrict: an account that has orders cannot be deleted, so order history is never lost.
+  customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  restaurant    Restaurant     @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+  rider         DeliveryBoy?   @relation(fields: [riderId], references: [id], onDelete: Restrict)
+  paymentEvents PaymentEvent[]
+
+  // Also serves as the customerId index (customerId is its first column).
+  @@unique([customerId, idempotencyKey])
+  @@index([restaurantId, status])
+  @@index([riderId, status])
+  @@index([status])
+  @@index([paymentStatus])
+  @@map("orders")
+}
+
+// One row per payment-provider event. The provider's event id is the primary key,
+// so the same webhook delivered twice cannot be recorded twice.
+model PaymentEvent {
+  id        String   @id
+  orderId   String   @db.Uuid
+  type      String
+  amount    Int
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@map("payment_events")
 }

@@ -1,5 +1,6 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
 import * as authService from "../services/auth.service.js";
+import * as orderService from "../services/order.service.js";
 
 // Handlers for /api/restaurants. Every handler works on RESTAURANT accounts (restaurants table).
 const ROLE = "RESTAURANT";
@@ -37,5 +38,11 @@ export async function forgotPassword(req, res) {
 /** POST /reset-password — public. */
 export async function resetPassword(req, res) {
   const result = await authService.resetPassword(req.validated.body, ROLE);
+  new ApiResponse(200, result).send(res);
+}
+
+/** GET /me/orders — logged-in restaurant. Its own orders, newest first; optional ?status=. */
+export async function listMyOrders(req, res) {
+  const result = await orderService.listRestaurantOrders(req.user.id, req.validated.query);
   new ApiResponse(200, result).send(res);
 }
