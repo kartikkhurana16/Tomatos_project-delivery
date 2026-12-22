@@ -27,4 +27,9 @@ if (!parsed.success) {
   process.exit(1);
 }
 
-export const env = Object.freeze(parsed.data);
+export const env = Object.freeze({
+  ...parsed.data,
+  // True only when NODE_ENV is explicitly "development". NODE_ENV above falls back to
+  // "development" when unset; use this flag for anything that must not run by default.
+  IS_DEVELOPMENT: process.env.NODE_ENV === "development",
+});

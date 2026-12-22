@@ -5,8 +5,9 @@ Dependencies: express, zod, jsonwebtoken, dotenv, cors, @prisma/client@6, ioredi
 Dev: nodemon, prisma@6. PostgreSQL (Supabase) via Prisma, Redis (Upstash, TLS) via ioredis.
 Testing is done manually with Postman (no automated test suite).
 
-Current state: **Step 2 done** — databases connected; authentication for CUSTOMER and ADMIN
-(access tokens, refresh tokens, Redis sessions, password reset); profile routes.
+Current state: **Step 3 done** — databases connected; authentication for CUSTOMER, ADMIN,
+RESTAURANT and RIDER (access tokens, refresh tokens, Redis sessions, password reset);
+profile routes for CUSTOMER and ADMIN.
 
 ## Commands
 
@@ -26,7 +27,7 @@ Database safety: never reset the database, drop data or run `prisma migrate rese
 
 ```
 prisma/
-  schema.prisma          Customer and Admin models (one table each)
+  schema.prisma          Customer, Admin, Restaurant, DeliveryBoy models (one table each)
   migrations/            SQL migrations (applied with migrate deploy)
 scripts/
   create-admin.js        one-off: create the first ADMIN account
@@ -39,12 +40,18 @@ src/
   controllers/
     user.controller.js   CUSTOMER handlers: signup, login, refresh, logout, forgot/reset password, getMe, updateMe
     admin.controller.js  ADMIN handlers: the same set + listCustomers
+    restaurant.controller.js  RESTAURANT handlers: signup, login, refresh, logout, forgot/reset password
+    rider.controller.js  RIDER handlers: the same auth set
   models/
     user.model.js        Prisma queries for the customers table
     admin.model.js       Prisma queries for the admins table
+    restaurant.model.js  Prisma queries for the restaurants table
+    delivery-boy.model.js Prisma queries for the delivery_boys table (role RIDER)
   routes/
     user.routes.js       /api/users  (CUSTOMER)
     admin.routes.js      /api/admin  (ADMIN)
+    restaurant.routes.js /api/restaurants (RESTAURANT)
+    rider.routes.js      /api/riders (RIDER)
   services/
     auth.service.js      shared signup, login, refresh, logout, forgot/reset password (role passed in)
     user.service.js      role -> model map (accountModel), profile read/update, customer list
@@ -99,7 +106,12 @@ keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Re
   passwordHash (bcrypt, 12 rounds), createdAt, updatedAt. There is no role column: the table
   is the role, and services add `role` to API responses. The same email may exist as both a
   customer and an admin; they are separate accounts with separate passwords.
-  Riders and restaurants will get their own tables and model files later.
+  `restaurants` (RESTAURANT) adds phone, address, lat, lng (double), description?, isActive.
+  `delivery_boys` (RIDER, Prisma model `DeliveryBoy`) adds phone, vehicleNumber?,
+  capacity (int, default 2), isActive. isActive defaults to true.
+  Migrations are additive: generate SQL with `prisma migrate diff --from-schema-datasource
+  ... --to-schema-datamodel ... --script`, review it, save it as a new migration folder, then
+  `migrate deploy`. Avoid `migrate dev` (it can offer a reset).
 - **Redis** (temporary, every key expires): sessions, refresh-token hashes, reset-token hashes.
 - Never put passwords, password hashes, or raw refresh/reset tokens in Redis.
 
@@ -107,8 +119,13 @@ keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Re
 
 Each group has its own controller (`user.controller.js`, `admin.controller.js`) that defines
 its handlers and passes its role to the shared `auth.service.js` / `user.service.js`. Those
-services pick the right model with `accountModel(role)`. To add riders later: `rider.model.js`,
-one entry in `ACCOUNT_MODELS` (user.service.js), `rider.controller.js`, `rider.routes.js`.
+services pick the right model with `accountModel(role)`. A new account type = a model file,
+one entry in `ACCOUNT_MODELS` (user.service.js, with `checksActive`), a controller and routes.
+
+`/api/restaurants` (RESTAURANT) and `/api/riders` (RIDER) have the six auth routes only
+(signup, login, refresh, logout, forgot/reset password), same responses as `/api/users`, no
+`/me`. Signup is public and returns tokens; restaurant body `{name, email, password, phone,
+address, lat, lng, description?}`, rider body `{name, email, password, phone, vehicleNumber?}`.
 
 | Route                         | `/api/users` (CUSTOMER)           | `/api/admin` (ADMIN)                  |
 |-------------------------------|-----------------------------------|---------------------------------------|
@@ -125,8 +142,13 @@ Rules:
 - signup always sets the group's role; any `role` in the body is ignored. Duplicate email -> 409
   (enforced by the unique index, so simultaneous requests are safe). Customer signup checks
   Redis first so no account is created that cannot log in.
+- signup never sets id, role, isActive or capacity from the body (Zod strips them, and each
+  model's create() picks only its own columns).
 - login: looks only in the group's table. Wrong email, wrong password, or an account from
-  another table all give the same 401 message.
+  another table all give the same 401 message. For RESTAURANT/RIDER, a correct password on an
+  inactive account -> 403 "Account is disabled".
+- Phone: 10–15 digits, optional leading +, spaces/dashes/brackets removed. lat −90..90,
+  lng −180..180 (JSON numbers).
 - Passwords: 8–72 **bytes** (bcrypt limit). Emails trimmed + lowercased.
 
 ## Tokens and sessions (`token.service.js`)
@@ -143,15 +165,18 @@ Rules:
   401, session untouched); (2) PostgreSQL `findById` in the role's table: account gone ->
   session deleted, 401; (3) one Lua script compares the stored hash and saves the new one
   atomically and restarts the session TTL. Old/wrong token for an existing session -> session
-  deleted, 401 (reuse detection). Every failure is the same 401. `isActive` is not checked yet
-  (no column on customers/admins); add the check in step 2 when the column exists.
+  deleted, 401 (reuse detection). Every failure is the same 401. For roles with
+  `checksActive` (RESTAURANT, RIDER), an inactive account in step 2 -> session deleted, 401.
+  Customers/admins have no isActive column.
+- `authenticate` does not read isActive (Redis only): whatever deactivates an account must
+  also call `deleteAllSessions(userId)` so its access tokens stop working at once.
 - **PostgreSQL is the only source of truth for accounts.** Never cache profiles, emails or
   password hashes in Redis; signup, login and refresh read/write accounts in PostgreSQL.
 - **Logout**: deletes the current session (both its tokens stop working).
 - **Reset token**: 32 random bytes base64url; only its SHA-256 in Redis for 15 minutes, linked to
   userId + role. A newer request replaces the older token. Consumed with `GETDEL` (works once).
   Reset saves the new password hash, then deletes all of the account's sessions.
-  No email service yet: only when `NODE_ENV` is explicitly `development` (raw `process.env`,
+  No email service yet: only when `env.IS_DEVELOPMENT` (NODE_ENV explicitly `development`,
   not the defaulted `env.NODE_ENV`) the token is printed to the server console; otherwise only
   "email not configured" is logged. Never returned in an API response.
 
@@ -227,7 +252,7 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 | Variable             | Rule                                   |
 |----------------------|----------------------------------------|
 | PORT                 | default `3000`                         |
-| NODE_ENV             | `development` / `production` / `test`, default `development` |
+| NODE_ENV             | `development` / `production` / `test`, default `development`. `env.IS_DEVELOPMENT` is true only when it is explicitly `development` |
 | DATABASE_URL         | required                               |
 | REDIS_URL            | required (`rediss://` for TLS)         |
 | AUTH_REDIS_URL       | optional; separate Redis for auth data, defaults to `REDIS_URL` |

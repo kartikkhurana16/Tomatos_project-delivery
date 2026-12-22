@@ -1,14 +1,17 @@
 import { ApiError } from "../utils/ApiError.js";
 import * as userModel from "../models/user.model.js";
 import * as adminModel from "../models/admin.model.js";
+import * as restaurantModel from "../models/restaurant.model.js";
+import * as deliveryBoyModel from "../models/delivery-boy.model.js";
 
 /*
  * Each account type has its own model (and table). This map lets shared logic
  * (auth.service, profile functions) pick the right model from the role.
- * Adding riders later = add a rider.model.js and one entry here.
+ * checksActive: the table has an isActive column; login and refresh reject inactive accounts.
  */
 const ACCOUNT_MODELS = {
   CUSTOMER: {
+    checksActive: false,
     create: userModel.createCustomer,
     findWithPasswordByEmail: userModel.findCustomerWithPasswordByEmail,
     findByEmail: userModel.findCustomerByEmail,
@@ -18,6 +21,7 @@ const ACCOUNT_MODELS = {
     isUniqueViolation: userModel.isUniqueViolation,
   },
   ADMIN: {
+    checksActive: false,
     create: adminModel.createAdmin,
     findWithPasswordByEmail: adminModel.findAdminWithPasswordByEmail,
     findByEmail: adminModel.findAdminByEmail,
@@ -26,7 +30,32 @@ const ACCOUNT_MODELS = {
     updatePasswordHash: adminModel.updateAdminPasswordHash,
     isUniqueViolation: adminModel.isUniqueViolation,
   },
+  RESTAURANT: {
+    checksActive: true,
+    create: restaurantModel.createRestaurant,
+    findWithPasswordByEmail: restaurantModel.findRestaurantWithPasswordByEmail,
+    findByEmail: restaurantModel.findRestaurantByEmail,
+    findById: restaurantModel.findRestaurantById,
+    updateName: restaurantModel.updateRestaurantName,
+    updatePasswordHash: restaurantModel.updateRestaurantPasswordHash,
+    isUniqueViolation: restaurantModel.isUniqueViolation,
+  },
+  RIDER: {
+    checksActive: true,
+    create: deliveryBoyModel.createDeliveryBoy,
+    findWithPasswordByEmail: deliveryBoyModel.findDeliveryBoyWithPasswordByEmail,
+    findByEmail: deliveryBoyModel.findDeliveryBoyByEmail,
+    findById: deliveryBoyModel.findDeliveryBoyById,
+    updateName: deliveryBoyModel.updateDeliveryBoyName,
+    updatePasswordHash: deliveryBoyModel.updateDeliveryBoyPasswordHash,
+    isUniqueViolation: deliveryBoyModel.isUniqueViolation,
+  },
 };
+
+/** True when the role's table has isActive and this account has it set to false. */
+export function isAccountDisabled(role, account) {
+  return accountModel(role).checksActive && account.isActive !== true;
+}
 
 export function accountModel(role) {
   const model = ACCOUNT_MODELS[role];

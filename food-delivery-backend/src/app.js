@@ -4,6 +4,8 @@ import { env } from "./config/env.js";
 import { errorHandler, notFoundHandler } from "./middlewares/error.middleware.js";
 import userRoutes from "./routes/user.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
+import restaurantRoutes from "./routes/restaurant.routes.js";
+import riderRoutes from "./routes/rider.routes.js";
 
 const app = express();
 
@@ -25,6 +27,8 @@ app.use(
 // 3. API routes
 app.use("/api/users", userRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/restaurants", restaurantRoutes);
+app.use("/api/riders", riderRoutes);
 
 // 4. Unknown routes -> 404
 app.use(notFoundHandler);

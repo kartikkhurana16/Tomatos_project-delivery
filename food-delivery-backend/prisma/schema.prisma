@@ -7,8 +7,7 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// Each kind of account has its own table. Riders and restaurants will get
-// their own tables in later steps.
+// Each kind of account has its own table (the table is the role).
 
 model Customer {
   id           String   @id @default(uuid()) @db.Uuid
@@ -31,4 +30,36 @@ model Admin {
   updatedAt    DateTime @updatedAt
 
   @@map("admins")
+}
+
+model Restaurant {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String
+  email        String   @unique
+  phone        String
+  passwordHash String
+  address      String
+  lat          Float
+  lng          Float
+  description  String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("restaurants")
+}
+
+model DeliveryBoy {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  email         String   @unique
+  phone         String
+  passwordHash  String
+  vehicleNumber String?
+  capacity      Int      @default(2)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("delivery_boys")
 }

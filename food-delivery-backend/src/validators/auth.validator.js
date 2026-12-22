@@ -45,3 +45,50 @@ export const resetPasswordSchema = z.object({
     .regex(/^[A-Za-z0-9_-]{43}$/, "Invalid reset token"),
   newPassword: passwordSchema,
 });
+
+// ---- Restaurant and rider signup -------------------------------------------
+// 10–15 digits, optional leading "+". Spaces, dashes and brackets are removed first.
+export const phoneSchema = z
+  .string({ error: "Phone is required" })
+  .trim()
+  .transform((value) => value.replace(/[\s()-]/g, ""))
+  .pipe(z.string().regex(/^\+?[0-9]{10,15}$/, "Phone must be 10–15 digits, optionally starting with +"));
+
+const coordinate = (label, limit) =>
+  z
+    .number({ error: `${label} must be a number` })
+    .min(-limit, `${label} must be between -${limit} and ${limit}`)
+    .max(limit, `${label} must be between -${limit} and ${limit}`);
+
+const optionalText = (label, max) =>
+  z
+    .string({ error: `${label} must be a string` })
+    .trim()
+    .max(max, `${label} must be at most ${max} characters`)
+    .optional()
+    .transform((value) => value || undefined); // "" -> not set
+
+// Any other field (id, role, isActive, capacity, ...) is stripped.
+export const restaurantSignupSchema = z.object({
+  name: nameSchema,
+  email: emailSchema,
+  password: passwordSchema,
+  phone: phoneSchema,
+  address: z
+    .string({ error: "Address is required" })
+    .trim()
+    .min(1, "Address is required")
+    .max(500, "Address must be at most 500 characters"),
+  lat: coordinate("lat", 90),
+  lng: coordinate("lng", 180),
+  description: optionalText("Description", 1000),
+});
+
+// Any other field (id, role, isActive, capacity, ...) is stripped.
+export const riderSignupSchema = z.object({
+  name: nameSchema,
+  email: emailSchema,
+  password: passwordSchema,
+  phone: phoneSchema,
+  vehicleNumber: optionalText("Vehicle number", 20),
+});
