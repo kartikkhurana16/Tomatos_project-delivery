@@ -1,54 +1,86 @@
 import { Redis } from "ioredis";
-import { env } from "./env.js";
 
-const useTls = env.REDIS_URL.startsWith("rediss://");
-
-/**
- * The one shared Redis client.
- * - lazyConnect: server.js decides when to connect.
+/*
+ * Redis connections, one per distinct URL.
+ *
+ * Each data module (auth today; cart, orders, ... later) asks for a client with
+ * getRedisClient(name, url). Modules that use the same URL share one connection;
+ * a module given its own URL (e.g. AUTH_REDIS_URL) gets its own connection, so its
+ * data can live on a separate Redis server without code changes.
+ *
+ * Client options:
+ * - lazyConnect: server.js decides when to connect (connectRedis).
  * - enableOfflineQueue false + maxRetriesPerRequest 1 + commandTimeout: when Redis is
  *   down, commands fail within milliseconds instead of waiting in a queue.
  * - retryStrategy: keep reconnecting forever, backing off up to 5 seconds.
  */
-export const redis = new Redis(env.REDIS_URL, {
-  ...(useTls ? { tls: {} } : {}),
-  lazyConnect: true,
-  enableOfflineQueue: false,
-  maxRetriesPerRequest: 1,
-  connectTimeout: 5_000,
-  commandTimeout: 2_000,
-  retryStrategy: (attempt) => Math.min(attempt * 500, 5_000),
-});
 
-if (!useTls) {
-  console.warn("Warning: REDIS_URL does not use TLS (rediss://)");
-}
+const clientsByUrl = new Map(); // url -> { client, names: Set<string> }
 
-// Log state changes only (not every retry). Never log the URL: it contains the password.
-let wasReady = false;
-redis.on("ready", () => {
-  wasReady = true;
-  console.log("Redis connected");
-});
-redis.on("error", (err) => {
-  if (wasReady) {
-    wasReady = false;
-    console.warn(`Redis connection lost (${err.code ?? err.message}); reconnecting...`);
+function createClient(url, label) {
+  const useTls = url.startsWith("rediss://");
+  if (!useTls) {
+    console.warn(`Warning: Redis URL for "${label}" does not use TLS (rediss://)`);
   }
-});
 
-export function isRedisReady() {
-  return redis.status === "ready";
+  const client = new Redis(url, {
+    ...(useTls ? { tls: {} } : {}),
+    lazyConnect: true,
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 5_000,
+    commandTimeout: 2_000,
+    retryStrategy: (attempt) => Math.min(attempt * 500, 5_000),
+  });
+
+  // Log state changes only (not every retry). Never log the URL: it contains the password.
+  let wasReady = false;
+  client.on("ready", () => {
+    wasReady = true;
+    console.log(`Redis connected (${label})`);
+  });
+  client.on("error", (err) => {
+    if (wasReady) {
+      wasReady = false;
+      console.warn(`Redis connection lost (${label}: ${err.code ?? err.message}); reconnecting...`);
+    }
+  });
+
+  return client;
 }
 
+/** The client for a data module. Same URL -> same shared connection. */
+export function getRedisClient(name, url) {
+  let entry = clientsByUrl.get(url);
+  if (!entry) {
+    entry = { client: createClient(url, name), names: new Set() };
+    clientsByUrl.set(url, entry);
+  }
+  entry.names.add(name);
+  return entry.client;
+}
+
+const label = (entry) => [...entry.names].join(", ");
+
+/** Connect every client created so far. Throws if any of them fails. */
 export async function connectRedis() {
-  await redis.connect();
+  const results = await Promise.allSettled(
+    [...clientsByUrl.values()].map(async (entry) => {
+      try {
+        await entry.client.connect();
+      } catch (err) {
+        throw new Error(`${label(entry)}: ${err.message}`);
+      }
+    }),
+  );
+  const failed = results.filter((r) => r.status === "rejected").map((r) => r.reason.message);
+  if (failed.length > 0) throw new Error(failed.join("; "));
 }
 
 export async function disconnectRedis() {
-  if (redis.status === "ready") {
-    await redis.quit();
-  } else {
-    redis.disconnect();
-  }
+  await Promise.allSettled(
+    [...clientsByUrl.values()].map(({ client }) =>
+      client.status === "ready" ? client.quit() : client.disconnect(),
+    ),
+  );
 }

@@ -1,5 +1,4 @@
 import bcrypt from "bcrypt";
-import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
 import { accountModel, withRole } from "./user.service.js";
 import * as tokenService from "./token.service.js";
@@ -67,8 +66,23 @@ export async function login({ email, password }, role) {
   return { user, ...tokens };
 }
 
-export function refresh(refreshToken, role) {
-  return tokenService.rotateRefreshToken(refreshToken, role);
+/**
+ * 1. Redis: the session exists and belongs to this role.
+ * 2. PostgreSQL: the account still exists in the role's table (source of truth).
+ *    Gone -> delete the session, 401.
+ * 3. Redis: verify and rotate the refresh-token hash, issue new tokens.
+ * (isActive: not in the customers/admins tables yet; check it here once it exists.)
+ */
+export async function refresh(refreshToken, role) {
+  const session = await tokenService.findRefreshSession(refreshToken, role);
+
+  const account = await accountModel(role).findById(session.userId);
+  if (!account) {
+    await tokenService.deleteSession(session.userId, session.sessionId);
+    throw tokenService.invalidRefreshTokenError();
+  }
+
+  return tokenService.rotateRefreshToken(refreshToken, session, role);
 }
 
 export function logout({ id, sessionId }) {
@@ -80,8 +94,9 @@ export async function forgotPassword(email, role) {
 
   if (account) {
     const resetToken = await tokenService.createResetToken({ id: account.id, role });
-    // No email service yet.
-    if (env.NODE_ENV === "development") {
+    // No email service yet. Print the token only when NODE_ENV is explicitly "development":
+    // read process.env, not env.NODE_ENV, which falls back to "development" when unset.
+    if (process.env.NODE_ENV === "development") {
       console.log(`[dev] Password reset token for ${role} ${account.email}: ${resetToken}`);
     } else {
       console.warn("Password reset requested, but no email service is configured");

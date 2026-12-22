@@ -34,7 +34,8 @@ src/
   config/
     env.js               validated environment config (dotenv + Zod)
     db.js                the one shared Prisma client
-    redis.js             the one shared ioredis client (TLS, auto-reconnect, fail-fast)
+    redis.js             Redis connections: getRedisClient(name, url), one client per distinct URL;
+                         connectRedis / disconnectRedis handle all of them
   controllers/
     user.controller.js   CUSTOMER handlers: signup, login, refresh, logout, forgot/reset password, getMe, updateMe
     admin.controller.js  ADMIN handlers: the same set + listCustomers
@@ -47,7 +48,10 @@ src/
   services/
     auth.service.js      shared signup, login, refresh, logout, forgot/reset password (role passed in)
     user.service.js      role -> model map (accountModel), profile read/update, customer list
-    token.service.js     ALL JWT, session, refresh/reset token and auth Redis code
+    token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
+  stores/
+    store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
+    auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
   middlewares/
     auth.middleware.js     authenticate, requireRole(...roles)
     validate.middleware.js validate({ body, params, query }) -> req.validated
@@ -66,7 +70,7 @@ src/
 
 ```
 Routes -> Middlewares -> Controllers -> Services -> Models -> PostgreSQL
-                                           \-> token.service -> Redis
+                                           \-> Stores -> Redis
 ```
 
 | Layer       | Responsibility                                                         |
@@ -76,8 +80,9 @@ Routes -> Middlewares -> Controllers -> Services -> Models -> PostgreSQL
 | Controllers | Read `req.validated` / `req.user`, call a service, send `ApiResponse`. |
 | Services    | Business logic. Throw `ApiError`. Know nothing about `req`/`res`.      |
 | Models      | Prisma queries only, one file per account table. No business rules. Never return `passwordHash` except the `find...WithPasswordByEmail` functions (login only). |
+| Stores      | Redis reads/writes only, one file per data module, each with its own key namespace. No business rules (token creation, hashing, TTL choices stay in services). |
 | Validators  | Reusable Zod schemas used with `validate()`.                           |
-| Config      | env, Prisma client, Redis client.                                      |
+| Config      | env, Prisma client, Redis connections.                                 |
 
 Each layer only calls the layer directly below it. Do not mix responsibilities.
 
@@ -134,15 +139,21 @@ Rules:
   exists and matches `id` + `role` -> `req.user = { id, role, sessionId }`. Never queries
   PostgreSQL. Ended session -> 401. Redis down -> 503.
 - **requireRole(...roles)**: after `authenticate`. No user -> 401, wrong role -> 403.
-- **Refresh**: one Lua script compares the stored hash and saves the new one atomically and
-  restarts the session TTL. Wrong role -> 401, session untouched. Old/wrong token for an
-  existing session -> session deleted, 401 (reuse detection).
+- **Refresh**: (1) Redis `HMGET`: session exists and matches the route's role (wrong role ->
+  401, session untouched); (2) PostgreSQL `findById` in the role's table: account gone ->
+  session deleted, 401; (3) one Lua script compares the stored hash and saves the new one
+  atomically and restarts the session TTL. Old/wrong token for an existing session -> session
+  deleted, 401 (reuse detection). Every failure is the same 401. `isActive` is not checked yet
+  (no column on customers/admins); add the check in step 2 when the column exists.
+- **PostgreSQL is the only source of truth for accounts.** Never cache profiles, emails or
+  password hashes in Redis; signup, login and refresh read/write accounts in PostgreSQL.
 - **Logout**: deletes the current session (both its tokens stop working).
 - **Reset token**: 32 random bytes base64url; only its SHA-256 in Redis for 15 minutes, linked to
   userId + role. A newer request replaces the older token. Consumed with `GETDEL` (works once).
   Reset saves the new password hash, then deletes all of the account's sessions.
-  No email service yet: in `NODE_ENV=development` the token is printed to the server console;
-  otherwise only "email not configured" is logged. Never returned in an API response.
+  No email service yet: only when `NODE_ENV` is explicitly `development` (raw `process.env`,
+  not the defaulted `env.NODE_ENV`) the token is printed to the server console; otherwise only
+  "email not configured" is logged. Never returned in an API response.
 
 ### Redis keys (all expire)
 
@@ -153,9 +164,25 @@ Rules:
 | `auth:reset:<sha256(token)>`     | string | JSON `{ userId, role }`           | 15 min               |
 | `auth:reset-user:<userId>`       | string | hash of the latest reset token    | 15 min               |
 
-Redis client (`config/redis.js`): TLS for `rediss://`, offline queue disabled, 2 s command
-timeout, reconnects forever with backoff. All auth Redis calls go through `withRedis()` in
-`token.service.js`, which turns connection failures into a fast 503.
+### Modular Redis
+
+Each data module has its own store file in `src/stores/`, its own key namespace and its own
+optional connection URL:
+
+| Module | Store file      | Namespace | Connection                          |
+|--------|-----------------|-----------|-------------------------------------|
+| auth   | `auth.store.js` | `auth:`   | `AUTH_REDIS_URL`, else `REDIS_URL`  |
+
+- Only a module's store reads or writes its namespace. Services call store functions, never
+  the Redis client directly.
+- `getRedisClient(name, url)` shares one connection between modules with the same URL, so a
+  module can move to its own Redis server just by setting its env var.
+- To add a module later (e.g. cart): `src/stores/cart.store.js` with
+  `getRedisClient("cart", env.CART_REDIS_URL ?? env.REDIS_URL)` and `namespacedKey("cart")`,
+  plus an optional `CART_REDIS_URL` in `env.js`. Wrap every call in `withRedis("<Service name>", ...)`.
+
+Redis clients: TLS for `rediss://`, offline queue disabled, 2 s command timeout, reconnects
+forever with backoff. `withRedis()` turns connection failures into a fast 503.
 
 ## Validation
 
@@ -203,6 +230,7 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 | NODE_ENV             | `development` / `production` / `test`, default `development` |
 | DATABASE_URL         | required                               |
 | REDIS_URL            | required (`rediss://` for TLS)         |
+| AUTH_REDIS_URL       | optional; separate Redis for auth data, defaults to `REDIS_URL` |
 | JWT_SECRET           | required, at least 32 chars            |
 | ACCESS_TOKEN_MINUTES | default `90`                           |
 | REFRESH_TOKEN_DAYS   | default `7`                            |
