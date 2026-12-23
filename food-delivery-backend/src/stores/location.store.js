@@ -9,7 +9,13 @@ import { assertExecOk, namespacedKey, withRedis } from "./store.utils.js";
  * Keys (latest value only, no history; the member is the rider id):
  *   riders:geo       geo set     rider position (longitude, latitude)
  *   riders:lastseen  sorted set  score = server time (ms) of the rider's last ping
+ *
+ * Online = last ping less than RIDER_ONLINE_WINDOW_MS ago (server time). No entry = offline.
+ * removeStaleRiders() deletes offline riders from both keys; a new ping adds them back.
  */
+
+/** A rider is online only if their last ping is less than this old. The one place this value lives. */
+export const RIDER_ONLINE_WINDOW_MS = 60_000;
 
 const SERVICE = "Location service";
 const redis = getRedisClient("location", env.REDIS_URL);
@@ -17,6 +23,34 @@ const key = namespacedKey("riders");
 
 const GEO_KEY = key("geo");
 const LAST_SEEN_KEY = key("lastseen");
+
+// Members per ZREM call, to stay well under Lua's unpack() argument limit.
+const CLEANUP_BATCH_SIZE = 500;
+
+/*
+ * Atomic stale-rider cleanup. Lua scripts run with no other command in between, so a ping
+ * cannot land halfway through: a rider who pinged before the script runs has a fresh score
+ * and is not selected; one who pings after it is simply added back. Running it from several
+ * server instances at once is safe: the scripts run one after another, and later ones find
+ * nothing left to remove.
+ * KEYS[1] riders:lastseen, KEYS[2] riders:geo
+ * ARGV[1] cutoff ms (score <= cutoff is stale), ARGV[2] batch size
+ * Returns the number of riders removed.
+ */
+redis.defineCommand("removeStaleRiders", {
+  numberOfKeys: 2,
+  lua: `
+    local removed = 0
+    while true do
+      local stale = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+      if #stale == 0 then break end
+      redis.call('ZREM', KEYS[1], unpack(stale))
+      redis.call('ZREM', KEYS[2], unpack(stale))
+      removed = removed + #stale
+    end
+    return removed
+  `,
+});
 
 /**
  * Save a rider's latest position and last-seen time, both sent in one MULTI.
@@ -42,5 +76,28 @@ export function saveRiderLocation(riderId, lat, lng, seenAtMs = Date.now()) {
       throw new Error("Location MULTI was not executed");
     }
     assertExecOk(results);
+  });
+}
+
+/**
+ * True only if the rider's last ping is less than RIDER_ONLINE_WINDOW_MS old.
+ * Reads the last-seen time itself, so it is correct even if the cleanup job has not run.
+ */
+export function isRiderOnline(riderId, nowMs = Date.now()) {
+  return withRedis(SERVICE, async () => {
+    const lastSeen = await redis.zscore(LAST_SEEN_KEY, riderId);
+    if (lastSeen === null) return false;
+    return nowMs - Number(lastSeen) < RIDER_ONLINE_WINDOW_MS;
+  });
+}
+
+/**
+ * Remove every rider whose last ping is RIDER_ONLINE_WINDOW_MS or older from riders:lastseen
+ * and riders:geo, atomically (one Lua script). Returns how many were removed.
+ */
+export function removeStaleRiders(nowMs = Date.now()) {
+  return withRedis(SERVICE, async () => {
+    const cutoff = nowMs - RIDER_ONLINE_WINDOW_MS;
+    return redis.removeStaleRiders(LAST_SEEN_KEY, GEO_KEY, cutoff, CLEANUP_BATCH_SIZE);
   });
 }

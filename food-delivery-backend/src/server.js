@@ -3,6 +3,7 @@ import app from "./app.js";
 import { env } from "./config/env.js";
 import { connectDatabase, disconnectDatabase } from "./config/db.js";
 import { connectRedis, disconnectRedis } from "./config/redis.js";
+import { startRiderCleanupJob, stopRiderCleanupJob } from "./jobs/rider-cleanup.job.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -26,7 +27,11 @@ async function start() {
     console.warn(`Redis is not reachable yet (${err.message}); retrying in the background`);
   }
 
-  // 3. HTTP server.
+  // 3. Background jobs. Started even if Redis is not up yet: each run logs its error and the
+  //    next run tries again.
+  startRiderCleanupJob();
+
+  // 4. HTTP server.
   server.on("error", (err) => {
     if (err.code === "EADDRINUSE") {
       console.error(`Port ${env.PORT} is already in use`);
@@ -63,6 +68,7 @@ async function shutdown(signal) {
       await closed;
       console.log("HTTP server closed");
     }
+    await stopRiderCleanupJob(); // before Redis closes, so a run in progress can finish
     await Promise.allSettled([disconnectDatabase(), disconnectRedis()]);
     console.log("Database and Redis connections closed");
     process.exit(0);

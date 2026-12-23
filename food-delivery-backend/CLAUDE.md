@@ -70,12 +70,15 @@ src/
     order-status.rules.js ALL status transition rules: who may move which status to which (403/409),
                          the PAID requirement for ACCEPTED, the timestamp column per status
     payment.service.js   payment webhook handling, mock full refund (createMockRefund)
-    location.service.js  rider location ping (Redis only, server time)
+    location.service.js  rider location ping, isRiderOnline, removeStaleRiders (Redis only, server time)
+  jobs/
+    rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
   stores/
     store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
-    location.store.js    the ONLY code touching riders:* keys (saveRiderLocation)
+    location.store.js    the ONLY code touching riders:* keys (saveRiderLocation, isRiderOnline,
+                         removeStaleRiders Lua script, RIDER_ONLINE_WINDOW_MS)
   middlewares/
     auth.middleware.js     authenticate, requireRole(...roles), requireSelf(param) (param = own id, else 403)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
@@ -119,7 +122,8 @@ Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/user
 `/api/restaurants`, `/api/riders`, `/api/orders`, `/api/payments` -> 404 handler -> error handler (always last).
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
-keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Redis.
+keep retrying in background) -> start rider cleanup job -> listen. SIGINT/SIGTERM close HTTP,
+stop the cleanup job, then close Prisma and Redis.
 
 ## Where data lives
 
@@ -147,7 +151,7 @@ keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Re
   ... --to-schema-datamodel ... --script`, review it, save it as a new migration folder, then
   `migrate deploy`. Avoid `migrate dev` (it can offer a reset).
 - **Redis** (temporary): sessions, refresh-token hashes, reset-token hashes (all expire);
-  rider latest location + last-seen time (`riders:*`, no expiry yet).
+  rider latest location + last-seen time (`riders:*`, removed by the cleanup job when offline).
 - Never put passwords, password hashes, or raw refresh/reset tokens in Redis.
 
 ## Route groups
@@ -275,7 +279,20 @@ Rules:
   `ZADD riders:lastseen <server Date.now() ms> <riderId>`. Latest value only, no history.
   Every EXEC result is checked; aborted EXEC, a missing result or an error -> 503 (never 200).
   Redis does not roll back a MULTI, so a failed pair may leave one write applied.
-- 200 `{ok: true}`. Not built yet: offline cleanup, nearest-rider search, dispatch, SSE/WebSocket.
+- 200 `{ok: true}`. Not built yet: nearest-rider search, dispatch, SSE/WebSocket.
+
+### Rider online/offline (no endpoint)
+
+- Online = last ping in `riders:lastseen` less than `RIDER_ONLINE_WINDOW_MS` (60 000, in
+  location.store.js, the only place this value lives) old, by server time. No entry -> offline.
+  `isRiderOnline(riderId)` reads the score itself and never relies on the cleanup job.
+  A new ping makes the rider online again.
+- Cleanup job (`src/jobs/rider-cleanup.job.js`): every 10 s, one Lua script removes every rider
+  with score <= now − 60 000 from `riders:lastseen` and `riders:geo` (batches of 500 inside the
+  script). Atomic, so a ping cannot land mid-cleanup; safe with several server instances. Runs
+  never overlap; errors are logged, never thrown; logs the count only when > 0. Started in
+  `server.js` after the Redis connect attempt; stopped (waiting for a run in progress) on
+  shutdown before Redis is closed. Scores and the cutoff both use the Node server clock.
 
 ### Redis keys (all expire)
 
@@ -286,7 +303,8 @@ Rules:
 | `auth:reset:<sha256(token)>`     | string | JSON `{ userId, role }`           | 15 min               |
 | `auth:reset-user:<userId>`       | string | hash of the latest reset token    | 15 min               |
 
-Location keys (no TTL yet; one entry per rider, overwritten on each ping):
+Location keys (no TTL; one entry per rider, overwritten on each ping; removed by the cleanup
+job once the rider is offline):
 
 | Key               | Type       | Member  | Value / score                 |
 |-------------------|------------|---------|-------------------------------|
