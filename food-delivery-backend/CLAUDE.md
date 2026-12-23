@@ -70,7 +70,7 @@ src/
     order-status.rules.js ALL status transition rules: who may move which status to which (403/409),
                          the PAID requirement for ACCEPTED, the timestamp column per status
     payment.service.js   payment webhook handling, mock full refund (createMockRefund)
-    location.service.js  rider location ping, isRiderOnline, removeStaleRiders (Redis only, server time)
+    location.service.js  rider location ping, isRiderOnline, removeStaleRiders, listNearbyRiders (admin)
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
@@ -78,7 +78,7 @@ src/
     store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
     location.store.js    the ONLY code touching riders:* keys (saveRiderLocation, isRiderOnline,
-                         removeStaleRiders Lua script, RIDER_ONLINE_WINDOW_MS)
+                         removeStaleRiders Lua script, findNearestRiders, RIDER_ONLINE_WINDOW_MS)
   middlewares/
     auth.middleware.js     authenticate, requireRole(...roles), requireSelf(param) (param = own id, else 403)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
@@ -90,7 +90,8 @@ src/
     order.validator.js   Idempotency-Key header, create-order body, order id, restaurant list query,
                          status-change body
     payment.validator.js payment webhook body
-    location.validator.js rider location body (lat ±85.05, lng ±180, JSON numbers only)
+    location.validator.js rider location body (lat ±85.05, lng ±180, JSON numbers only);
+                         nearby-riders query (strict decimal strings, no coercion)
   utils/
     ApiError.js          ApiError class + helpers
     ApiResponse.js       ApiResponse class for success responses
@@ -178,6 +179,7 @@ address, lat, lng, description?}`, rider body `{name, email, password, phone, ve
 | POST `/reset-password`        | public; body `{resetToken, newPassword}`; 200 | same              |
 | GET / PATCH `/me`             | CUSTOMER; PATCH `{name}` only     | ADMIN; PATCH `{name}` only            |
 | GET `/users?page=&limit=`     | —                                 | ADMIN; customers, paginated (limit ≤ 100) |
+| GET `/riders/nearby?lat=&lng=&radiusKm=` | —                      | ADMIN; online riders nearby (below) |
 
 Rules:
 - signup always sets the group's role; any `role` in the body is ignored. Duplicate email -> 409
@@ -279,7 +281,20 @@ Rules:
   `ZADD riders:lastseen <server Date.now() ms> <riderId>`. Latest value only, no history.
   Every EXEC result is checked; aborted EXEC, a missing result or an error -> 503 (never 200).
   Redis does not roll back a MULTI, so a failed pair may leave one write applied.
-- 200 `{ok: true}`. Not built yet: nearest-rider search, dispatch, SSE/WebSocket.
+- 200 `{ok: true}`. Not built yet: dispatch, offers, SSE/WebSocket.
+
+### Nearest riders
+
+- `findNearestRiders({lat, lng, radiusKm, limit?, excludeIds?})` (location.store.js, for dispatch
+  later) -> `[{riderId, distanceKm, lastSeenAt}]`, nearest first. `GEOSEARCH riders:geo
+  FROMLONLAT <lng> <lat> BYRADIUS <r> km ASC WITHDIST` (no COUNT), then ONE `ZMSCORE
+  riders:lastseen` for all found riders; drops offline (no last-seen or ≥ 60 s, checked here, not
+  via the cleanup job) and excluded riders, THEN applies `limit`. [] when nobody. No capacity or
+  isActive check (dispatch will do that).
+- GET `/api/admin/riders/nearby` — ADMIN. `lat` (±85.05), `lng` (±180) required; `radiusKm`
+  optional, default 5, > 0, ≤ 20. Plain decimal strings only: missing, empty, `abc`, `1e3`,
+  repeated keys -> 400 (never coerced, so "" never becomes 0). 200 `{riders: [{riderId,
+  distanceKm, secondsSinceLastPing}]}`, at most 100 (nearest). Redis only.
 
 ### Rider online/offline (no endpoint)
 

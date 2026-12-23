@@ -12,6 +12,7 @@ import { assertExecOk, namespacedKey, withRedis } from "./store.utils.js";
  *
  * Online = last ping less than RIDER_ONLINE_WINDOW_MS ago (server time). No entry = offline.
  * removeStaleRiders() deletes offline riders from both keys; a new ping adds them back.
+ * findNearestRiders() returns online riders near a point (used by the admin endpoint; dispatch later).
  */
 
 /** A rider is online only if their last ping is less than this old. The one place this value lives. */
@@ -99,5 +100,39 @@ export function removeStaleRiders(nowMs = Date.now()) {
   return withRedis(SERVICE, async () => {
     const cutoff = nowMs - RIDER_ONLINE_WINDOW_MS;
     return redis.removeStaleRiders(LAST_SEEN_KEY, GEO_KEY, cutoff, CLEANUP_BATCH_SIZE);
+  });
+}
+
+/**
+ * Online riders within `radiusKm` of (lat, lng), nearest first:
+ * [{ riderId, distanceKm, lastSeenAt }] (lastSeenAt = server time of the last ping, ms).
+ *
+ * 1. GEOSEARCH riders:geo (longitude first) BYRADIUS ASC WITHDIST, with no COUNT, so offline
+ *    or excluded riders cannot crowd out online ones.
+ * 2. ZMSCORE riders:lastseen for all found riders in ONE call.
+ * 3. Drop riders that are offline (no last-seen, or RIDER_ONLINE_WINDOW_MS or older; checked
+ *    here, never relying on the cleanup job) or in `excludeIds`.
+ * 4. Then apply `limit` (omit it for no limit).
+ * Returns [] when nobody is found. Does not check capacity or isActive (dispatch does).
+ */
+export function findNearestRiders({ lat, lng, radiusKm, limit, excludeIds = [], nowMs = Date.now() }) {
+  return withRedis(SERVICE, async () => {
+    const found = await redis.geosearch(
+      GEO_KEY, "FROMLONLAT", lng, lat, "BYRADIUS", radiusKm, "km", "ASC", "WITHDIST",
+    );
+    if (found.length === 0) return [];
+
+    const lastSeen = await redis.zmscore(LAST_SEEN_KEY, ...found.map(([riderId]) => riderId));
+    const excluded = new Set(excludeIds);
+
+    const riders = [];
+    found.forEach(([riderId, distance], i) => {
+      if (lastSeen[i] === null || excluded.has(riderId)) return;
+      const lastSeenAt = Number(lastSeen[i]);
+      if (nowMs - lastSeenAt >= RIDER_ONLINE_WINDOW_MS) return;
+      riders.push({ riderId, distanceKm: Number(distance), lastSeenAt });
+    });
+
+    return limit === undefined ? riders : riders.slice(0, limit);
   });
 }

@@ -1,6 +1,7 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
 import * as authService from "../services/auth.service.js";
 import * as userService from "../services/user.service.js";
+import * as locationService from "../services/location.service.js";
 
 // Handlers for /api/admin. Every handler works on ADMIN accounts (admins table).
 const ROLE = "ADMIN";
@@ -62,5 +63,11 @@ export async function updateMe(req, res) {
 /** GET /users?page=&limit= — paginated customer list. */
 export async function listCustomers(req, res) {
   const result = await userService.listCustomers(req.validated.query);
+  new ApiResponse(200, result).send(res);
+}
+
+/** GET /riders/nearby?lat=&lng=&radiusKm= — online riders near a point, nearest first. Redis only. */
+export async function listNearbyRiders(req, res) {
+  const result = await locationService.listNearbyRiders(req.validated.query);
   new ApiResponse(200, result).send(res);
 }

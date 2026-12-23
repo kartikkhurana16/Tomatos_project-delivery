@@ -4,6 +4,7 @@ import { validate } from "../middlewares/validate.middleware.js";
 import * as adminController from "../controllers/admin.controller.js";
 import * as authSchemas from "../validators/auth.validator.js";
 import { listUsersQuerySchema, updateProfileSchema } from "../validators/user.validator.js";
+import { nearbyRidersQuerySchema } from "../validators/location.validator.js";
 
 // Mounted at /api/admin. ADMIN accounts only.
 const adminOnly = [authenticate, requireRole("ADMIN")];
@@ -21,5 +22,7 @@ router.get("/me", ...adminOnly, adminController.getMe);
 router.patch("/me", ...adminOnly, validate({ body: updateProfileSchema }), adminController.updateMe);
 
 router.get("/users", ...adminOnly, validate({ query: listUsersQuerySchema }), adminController.listCustomers);
+
+router.get("/riders/nearby", ...adminOnly, validate({ query: nearbyRidersQuerySchema }), adminController.listNearbyRiders);
 
 export default router;

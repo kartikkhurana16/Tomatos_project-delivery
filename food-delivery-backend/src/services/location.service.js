@@ -18,3 +18,24 @@ export function isRiderOnline(riderId) {
 export function removeStaleRiders() {
   return locationStore.removeStaleRiders(Date.now());
 }
+
+// Most riders the admin nearby list returns (the closest ones).
+const NEARBY_LIST_LIMIT = 100;
+
+/**
+ * Admin view: online riders near a point, nearest first.
+ * Returns { riders: [{ riderId, distanceKm, secondsSinceLastPing }] }.
+ */
+export async function listNearbyRiders({ lat, lng, radiusKm }) {
+  const nowMs = Date.now();
+  const riders = await locationStore.findNearestRiders({
+    lat, lng, radiusKm, limit: NEARBY_LIST_LIMIT, nowMs,
+  });
+  return {
+    riders: riders.map(({ riderId, distanceKm, lastSeenAt }) => ({
+      riderId,
+      distanceKm,
+      secondsSinceLastPing: Math.max(0, Math.floor((nowMs - lastSeenAt) / 1000)),
+    })),
+  };
+}
