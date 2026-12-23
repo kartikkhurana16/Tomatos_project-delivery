@@ -1,5 +1,6 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
 import * as authService from "../services/auth.service.js";
+import * as locationService from "../services/location.service.js";
 
 // Handlers for /api/riders. Every handler works on RIDER accounts (delivery_boys table).
 const ROLE = "RIDER";
@@ -38,4 +39,10 @@ export async function forgotPassword(req, res) {
 export async function resetPassword(req, res) {
   const result = await authService.resetPassword(req.validated.body, ROLE);
   new ApiResponse(200, result).send(res);
+}
+
+/** POST /:id/location — logged-in rider, own id only (403 otherwise). Redis only. */
+export async function updateLocation(req, res) {
+  await locationService.updateRiderLocation(req.user.id, req.validated.body);
+  new ApiResponse(200, { ok: true }).send(res);
 }

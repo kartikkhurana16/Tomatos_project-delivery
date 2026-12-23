@@ -70,12 +70,14 @@ src/
     order-status.rules.js ALL status transition rules: who may move which status to which (403/409),
                          the PAID requirement for ACCEPTED, the timestamp column per status
     payment.service.js   payment webhook handling, mock full refund (createMockRefund)
+    location.service.js  rider location ping (Redis only, server time)
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
   stores/
     store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
+    location.store.js    the ONLY code touching riders:* keys (saveRiderLocation)
   middlewares/
-    auth.middleware.js     authenticate, requireRole(...roles)
+    auth.middleware.js     authenticate, requireRole(...roles), requireSelf(param) (param = own id, else 403)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
     error.middleware.js    notFoundHandler, errorHandler
     webhook.middleware.js  verifyPaymentSignature (HMAC-SHA256 of req.rawBody)
@@ -85,6 +87,7 @@ src/
     order.validator.js   Idempotency-Key header, create-order body, order id, restaurant list query,
                          status-change body
     payment.validator.js payment webhook body
+    location.validator.js rider location body (lat ±85.05, lng ±180, JSON numbers only)
   utils/
     ApiError.js          ApiError class + helpers
     ApiResponse.js       ApiResponse class for success responses
@@ -143,7 +146,8 @@ keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Re
 - Migrations are additive: generate SQL with `prisma migrate diff --from-schema-datasource
   ... --to-schema-datamodel ... --script`, review it, save it as a new migration folder, then
   `migrate deploy`. Avoid `migrate dev` (it can offer a reset).
-- **Redis** (temporary, every key expires): sessions, refresh-token hashes, reset-token hashes.
+- **Redis** (temporary): sessions, refresh-token hashes, reset-token hashes (all expire);
+  rider latest location + last-seen time (`riders:*`, no expiry yet).
 - Never put passwords, password hashes, or raw refresh/reset tokens in Redis.
 
 ## Route groups
@@ -155,7 +159,7 @@ one entry in `ACCOUNT_MODELS` (user.service.js, with `checksActive`), a controll
 
 `/api/restaurants` (RESTAURANT) and `/api/riders` (RIDER) have the six auth routes
 (signup, login, refresh, logout, forgot/reset password), same responses as `/api/users`, no
-`/me`. Signup is public and returns tokens; restaurant body `{name, email, password, phone,
+`/me`. `/api/riders` also has POST `/:id/location` (below). Signup is public and returns tokens; restaurant body `{name, email, password, phone,
 address, lat, lng, description?}`, rider body `{name, email, password, phone, vehicleNumber?}`.
 `/api/restaurants` also has GET `/me/orders` (RESTAURANT): its own orders, newest first,
 `?status=&page=&limit=` (limit ≤ 100), 200 `{orders, pagination}`.
@@ -262,6 +266,17 @@ Rules:
   not the defaulted `env.NODE_ENV`) the token is printed to the server console; otherwise only
   "email not configured" is logged. Never returned in an API response.
 
+### Rider location (`POST /api/riders/:id/location`)
+
+- RIDER only; `:id` must be the token's rider id (`requireSelf`), else 403. Body `{lat, lng}`:
+  JSON numbers only (strings, null, missing -> 400, no coercion); lat −85.05..85.05 (Redis GEO
+  limit), lng −180..180. Other fields (e.g. a client timestamp) are stripped.
+- Redis only, never PostgreSQL. One MULTI: `GEOADD riders:geo <lng> <lat> <riderId>` and
+  `ZADD riders:lastseen <server Date.now() ms> <riderId>`. Latest value only, no history.
+  Every EXEC result is checked; aborted EXEC, a missing result or an error -> 503 (never 200).
+  Redis does not roll back a MULTI, so a failed pair may leave one write applied.
+- 200 `{ok: true}`. Not built yet: offline cleanup, nearest-rider search, dispatch, SSE/WebSocket.
+
 ### Redis keys (all expire)
 
 | Key                              | Type   | Contents                          | TTL                  |
@@ -271,6 +286,13 @@ Rules:
 | `auth:reset:<sha256(token)>`     | string | JSON `{ userId, role }`           | 15 min               |
 | `auth:reset-user:<userId>`       | string | hash of the latest reset token    | 15 min               |
 
+Location keys (no TTL yet; one entry per rider, overwritten on each ping):
+
+| Key               | Type       | Member  | Value / score                 |
+|-------------------|------------|---------|-------------------------------|
+| `riders:geo`      | geo (zset) | riderId | position (lng, lat)           |
+| `riders:lastseen` | sorted set | riderId | server time of last ping (ms) |
+
 ### Modular Redis
 
 Each data module has its own store file in `src/stores/`, its own key namespace and its own
@@ -279,6 +301,7 @@ optional connection URL:
 | Module | Store file      | Namespace | Connection                          |
 |--------|-----------------|-----------|-------------------------------------|
 | auth   | `auth.store.js` | `auth:`   | `AUTH_REDIS_URL`, else `REDIS_URL`  |
+| location | `location.store.js` | `riders:` | `REDIS_URL`                   |
 
 - Only a module's store reads or writes its namespace. Services call store functions, never
   the Redis client directly.

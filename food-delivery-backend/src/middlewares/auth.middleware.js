@@ -53,3 +53,22 @@ export function requireRole(...roles) {
     next();
   };
 }
+
+/**
+ * The route parameter `param` must be the logged-in user's own id, otherwise 403.
+ * Must run after `authenticate`. Ids are compared case-insensitively (UUIDs).
+ *
+ * Usage: requireSelf("id")  ->  /api/riders/:id/location only for that rider
+ */
+export function requireSelf(param) {
+  return (req, _res, next) => {
+    if (!req.user) {
+      throw ApiError.unauthorized("Authentication required");
+    }
+    const value = req.params[param];
+    if (typeof value !== "string" || value.toLowerCase() !== req.user.id.toLowerCase()) {
+      throw ApiError.forbidden("You can only update your own location");
+    }
+    next();
+  };
+}
