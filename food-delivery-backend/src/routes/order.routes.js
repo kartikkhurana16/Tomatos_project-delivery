@@ -24,4 +24,13 @@ router.get(
   orderController.getOrder,
 );
 
+// Who may make which change is decided in services/order-status.rules.js (403 / 409).
+router.post(
+  "/:id/status",
+  authenticate,
+  requireRole("CUSTOMER", "RESTAURANT", "RIDER", "ADMIN"),
+  validate({ params: orderSchemas.orderIdParamsSchema, body: orderSchemas.updateOrderStatusSchema }),
+  orderController.updateOrderStatus,
+);
+
 export default router;

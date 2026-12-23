@@ -96,3 +96,38 @@ export async function listOrdersByRestaurant({ restaurantId, status, skip, take 
   ]);
   return { orders, total };
 }
+
+/*
+ * ---- Status changes and payments ---------------------------------------------
+ * Functions below take an optional `db` (a transaction client from runInTransaction).
+ * Without one they use the shared client.
+ */
+
+/** Run `fn(tx)` in one database transaction. Pass `tx` as `db` to the functions below. */
+export function runInTransaction(fn) {
+  return prisma.$transaction(fn);
+}
+
+/**
+ * Lock the order row (SELECT ... FOR UPDATE) until the transaction ends, then read it.
+ * Must be called with a transaction client. Returns null if the order does not exist.
+ */
+export async function findOrderByIdForUpdate(id, db) {
+  const rows = await db.$queryRaw`SELECT 1 FROM "orders" WHERE "id" = ${id}::uuid FOR UPDATE`;
+  if (rows.length === 0) return null;
+  return db.order.findUnique({ where: { id }, select: publicFields });
+}
+
+/**
+ * Atomic conditional update: changes the order only if it still has `status` and
+ * `paymentStatus` (the values the caller checked). One UPDATE ... WHERE statement.
+ * Returns the updated order, or null if the order no longer matched.
+ */
+export async function updateOrderIfUnchanged({ id, status, paymentStatus }, data, db = prisma) {
+  const rows = await db.order.updateManyAndReturn({
+    where: { id, status, paymentStatus },
+    data,
+    select: publicFields,
+  });
+  return rows[0] ?? null;
+}

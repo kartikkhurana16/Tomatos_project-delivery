@@ -13,6 +13,11 @@ export const envSchema = z.object({
     .min(32, "JWT_SECRET must be at least 32 characters long"),
   ACCESS_TOKEN_MINUTES: z.coerce.number().int().positive().default(90),
   REFRESH_TOKEN_DAYS: z.coerce.number().int().positive().default(7),
+  // Optional: HMAC key for payment webhooks. Unset -> POST /api/payments/webhook returns 503.
+  PAYMENT_WEBHOOK_SECRET: z
+    .string()
+    .min(32, "PAYMENT_WEBHOOK_SECRET must be at least 32 characters long")
+    .optional(),
   CORS_ORIGIN: z.string().min(1).default("http://localhost:5173"),
 });
 

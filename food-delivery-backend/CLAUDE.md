@@ -5,7 +5,8 @@ Dependencies: express, zod, jsonwebtoken, dotenv, cors, @prisma/client@6, ioredi
 Dev: nodemon, prisma@6. PostgreSQL (Supabase) via Prisma, Redis (Upstash, TLS) via ioredis.
 Testing is done manually with Postman (no automated test suite).
 
-Current state: **Step 3 done**, plus orders (create with idempotency, view, restaurant list) —
+Current state: **Step 3 done**, plus orders (create with idempotency, view, restaurant list, status changes) and a mock
+payment webhook with mock refunds —
 databases connected; authentication for CUSTOMER, ADMIN,
 RESTAURANT and RIDER (access tokens, refresh tokens, Redis sessions, password reset);
 profile routes for CUSTOMER and ADMIN.
@@ -43,24 +44,32 @@ src/
     admin.controller.js  ADMIN handlers: the same set + listCustomers
     restaurant.controller.js  RESTAURANT handlers: signup, login, refresh, logout, forgot/reset password
     rider.controller.js  RIDER handlers: the same auth set
-    order.controller.js  /api/orders handlers: createOrder, getOrder
+    order.controller.js  /api/orders handlers: createOrder, getOrder, updateOrderStatus
+    payment.controller.js /api/payments handler: paymentWebhook
   models/
     user.model.js        Prisma queries for the customers table
     admin.model.js       Prisma queries for the admins table
     restaurant.model.js  Prisma queries for the restaurants table
     delivery-boy.model.js Prisma queries for the delivery_boys table (role RIDER)
     order.model.js       Prisma queries for the orders table (never returns requestHash/idempotencyKey,
-                         except findOrderByCustomerAndKey -> requestHash, for the idempotency check)
+                         except findOrderByCustomerAndKey -> requestHash, for the idempotency check);
+                         runInTransaction, findOrderByIdForUpdate (row lock), updateOrderIfUnchanged
+    payment-event.model.js Prisma queries for the payment_events table
   routes/
     user.routes.js       /api/users  (CUSTOMER)
     admin.routes.js      /api/admin  (ADMIN)
     restaurant.routes.js /api/restaurants (RESTAURANT)
     rider.routes.js      /api/riders (RIDER)
     order.routes.js      /api/orders
+    payment.routes.js    /api/payments (signed webhook, no user login)
   services/
     auth.service.js      shared signup, login, refresh, logout, forgot/reset password (role passed in)
     user.service.js      role -> model map (accountModel), profile read/update, customer list
-    order.service.js     order creation (server total, idempotency), view access, restaurant list
+    order.service.js     order creation (server total, idempotency), view access, restaurant list,
+                         status changes (locked transaction)
+    order-status.rules.js ALL status transition rules: who may move which status to which (403/409),
+                         the PAID requirement for ACCEPTED, the timestamp column per status
+    payment.service.js   payment webhook handling, mock full refund (createMockRefund)
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
   stores/
     store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
@@ -69,10 +78,13 @@ src/
     auth.middleware.js     authenticate, requireRole(...roles)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
     error.middleware.js    notFoundHandler, errorHandler
+    webhook.middleware.js  verifyPaymentSignature (HMAC-SHA256 of req.rawBody)
   validators/
     auth.validator.js    signup/login/refresh/forgot/reset schemas, email/password/name rules
     user.validator.js    profile update and list-query schemas
-    order.validator.js   Idempotency-Key header, create-order body, order id, restaurant list query
+    order.validator.js   Idempotency-Key header, create-order body, order id, restaurant list query,
+                         status-change body
+    payment.validator.js payment webhook body
   utils/
     ApiError.js          ApiError class + helpers
     ApiResponse.js       ApiResponse class for success responses
@@ -101,7 +113,7 @@ Routes -> Middlewares -> Controllers -> Services -> Models -> PostgreSQL
 Each layer only calls the layer directly below it. Do not mix responsibilities.
 
 Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/users`, `/api/admin`,
-`/api/restaurants`, `/api/riders`, `/api/orders` -> 404 handler -> error handler (always last).
+`/api/restaurants`, `/api/riders`, `/api/orders`, `/api/payments` -> 404 handler -> error handler (always last).
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
 keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Redis.
@@ -126,7 +138,8 @@ keep retrying in background) -> listen. SIGINT/SIGTERM close HTTP, Prisma and Re
   covers customerId.
 - `payment_events` (model `PaymentEvent`): id = the provider's event id (text primary key, so a
   repeated webhook cannot be stored twice), orderId (FK, RESTRICT, indexed), type, amount (paise).
-  No routes write payment_events yet.
+  Types: `payment.succeeded` (from the webhook) and `refund` (mock; id `refund:<orderId>`, so at
+  most one refund per order). Webhook event ids may not contain `:`.
 - Migrations are additive: generate SQL with `prisma migrate diff --from-schema-datasource
   ... --to-schema-datamodel ... --script`, review it, save it as a new migration folder, then
   `migrate deploy`. Avoid `migrate dev` (it can offer a reset).
@@ -187,6 +200,37 @@ Rules:
   winner and answers the same way. Keys are per customer.
 - GET `/:id` — the order's customer, its restaurant, its assigned rider, or any admin.
   Anyone else gets 404 (same as a missing order, so ids cannot be probed). 200 `{order}`.
+- POST `/:id/status` — any logged-in role. Body `{status}`. Rules live only in
+  `services/order-status.rules.js`:
+
+  | Role | From | To |
+  |---|---|---|
+  | RESTAURANT (own) | PLACED (only if paymentStatus PAID) | ACCEPTED |
+  | RESTAURANT (own) | ACCEPTED | READY |
+  | RIDER (assigned) | READY | PICKED_UP |
+  | RIDER (assigned) | PICKED_UP | DELIVERED |
+  | CUSTOMER (own) | PLACED (paid or unpaid) | CANCELLED |
+  | RESTAURANT (own) | PLACED, ACCEPTED | CANCELLED |
+  | ADMIN | PLACED, ACCEPTED, READY | CANCELLED |
+
+  Missing order 404. Role that can never set the status, or not the user's own order -> 403
+  (riders can never cancel). Wrong current status, target PLACED, or ACCEPTED while unpaid -> 409.
+  CANCELLED and DELIVERED are final. One transaction: `SELECT ... FOR UPDATE` on the order row,
+  check the rules, then `UPDATE ... WHERE id AND status = <current> AND paymentStatus = <current>`
+  setting the status and its timestamp (acceptedAt/readyAt/pickedUpAt/deliveredAt/cancelledAt).
+  Cancelling a PAID order also inserts one mock full refund and sets paymentStatus REFUNDED;
+  a PENDING order is cancelled with no refund. 200 `{order}`.
+- Payment: a new order is PLACED + PENDING and waits there until payment succeeds.
+
+### Payments (`/api/payments`)
+
+- POST `/webhook` — no login; header `X-Payment-Signature` = hex HMAC-SHA256 of the raw body
+  with `PAYMENT_WEBHOOK_SECRET` (missing/wrong -> 401; secret unset -> 503). Body
+  `{id, type: "payment.succeeded", orderId, amount}`. One transaction with the order row locked:
+  same event id again -> 200 `duplicate: true`, nothing changes; event id used for another
+  order -> 409; amount ≠ order total -> 409; paymentStatus not PENDING -> 409; order CANCELLED
+  -> payment stored + mock full refund + REFUNDED; otherwise payment stored + PAID (status stays
+  PLACED). 200 `{received, duplicate, order}`. No real payment or refund provider.
 - `validate()` also accepts `headers` (lowercase keys) -> `req.validated.headers`.
 
 ## Tokens and sessions (`token.service.js`)
@@ -298,6 +342,7 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 | ACCESS_TOKEN_MINUTES | default `90`                           |
 | REFRESH_TOKEN_DAYS   | default `7`                            |
 | CORS_ORIGIN          | default `http://localhost:5173`        |
+| PAYMENT_WEBHOOK_SECRET | optional, at least 32 chars; HMAC key for `/api/payments/webhook` (unset -> 503) |
 | ADMIN_NAME / ADMIN_EMAIL / ADMIN_PASSWORD | only for `npm run create-admin` |
 
 `.env` is local only and git-ignored. `.env.example` holds placeholders only.
@@ -323,5 +368,5 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 
 ## Not built yet
 
-Email delivery, rate limiting, order status changes (accept/ready/pickup/deliver/cancel),
-rider assignment, payments, dispatch, restaurant and food management (menu), background workers.
+Email delivery, rate limiting, rider assignment (riderId is never set by any route yet),
+a real payment/refund provider, dispatch, restaurant and food management (menu), background workers.

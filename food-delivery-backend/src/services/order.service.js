@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { ApiError } from "../utils/ApiError.js";
 import * as orderModel from "../models/order.model.js";
 import * as restaurantModel from "../models/restaurant.model.js";
+import { assertTransitionAllowed, STATUS_TIMESTAMPS } from "./order-status.rules.js";
+import { createMockRefund } from "./payment.service.js";
 
 // Postgres INTEGER limit is ~₹2.1 crore; orders are capped well below it.
 const MAX_ORDER_TOTAL = 100000000; // paise = ₹10,00,000
@@ -122,4 +124,38 @@ export async function listRestaurantOrders(restaurantId, { status, page, limit }
     orders,
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
+}
+
+/**
+ * Change an order's status. One transaction:
+ * 1. lock the order row (SELECT ... FOR UPDATE) -> missing order 404
+ * 2. check the rules in order-status.rules.js on the locked row -> 403 / 409
+ * 3. UPDATE ... WHERE id AND status = <current> AND paymentStatus = <current>, setting the
+ *    status and its timestamp
+ * 4. cancelling a PAID order: also one mock full refund and paymentStatus REFUNDED
+ *    (a PENDING order is cancelled with no refund: nothing was paid)
+ * If anything fails, nothing is saved.
+ */
+export async function updateOrderStatus(user, orderId, newStatus) {
+  return orderModel.runInTransaction(async (tx) => {
+    const order = await orderModel.findOrderByIdForUpdate(orderId, tx);
+    if (!order) throw ApiError.notFound("Order not found");
+
+    assertTransitionAllowed(user, order, newStatus);
+
+    const data = { status: newStatus, [STATUS_TIMESTAMPS[newStatus]]: new Date() };
+    const refund = newStatus === "CANCELLED" && order.paymentStatus === "PAID";
+    if (refund) {
+      await createMockRefund(order, tx);
+      data.paymentStatus = "REFUNDED";
+    }
+
+    const updated = await orderModel.updateOrderIfUnchanged(
+      { id: orderId, status: order.status, paymentStatus: order.paymentStatus },
+      data,
+      tx,
+    );
+    if (!updated) throw ApiError.conflict("Order status changed, please retry");
+    return updated;
+  });
 }

@@ -55,3 +55,8 @@ export const listRestaurantOrdersQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+
+// Any status is accepted here; order-status.rules.js decides which transitions are allowed (403/409).
+export const updateOrderStatusSchema = z.object({
+  status: z.enum(ORDER_STATUSES, { error: `status must be one of ${ORDER_STATUSES.join(", ")}` }),
+});
