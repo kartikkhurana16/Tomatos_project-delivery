@@ -19,6 +19,11 @@ export const envSchema = z.object({
     .min(32, "PAYMENT_WEBHOOK_SECRET must be at least 32 characters long")
     .optional(),
   CORS_ORIGIN: z.string().min(1).default("http://localhost:5173"),
+  // Eval test hook (POST /api/eval/actors). On only when exactly "true"; anything else is off.
+  EVAL_HOOKS_ENABLED: z
+    .string()
+    .optional()
+    .transform((value) => value === "true"),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -29,6 +34,12 @@ if (!parsed.success) {
     .map((issue) => `  - ${issue.path.join(".")}: ${issue.message}`)
     .join("\n");
   console.error(`Invalid environment configuration:\n${problems}`);
+  process.exit(1);
+}
+
+// The eval hook creates accounts and tokens with no login: never allow it in production.
+if (parsed.data.EVAL_HOOKS_ENABLED && parsed.data.NODE_ENV === "production") {
+  console.error("Invalid environment configuration:\n  - EVAL_HOOKS_ENABLED must not be true when NODE_ENV is production");
   process.exit(1);
 }
 

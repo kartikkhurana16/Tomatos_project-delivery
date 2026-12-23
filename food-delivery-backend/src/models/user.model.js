@@ -62,3 +62,11 @@ export async function listCustomers({ skip, take }) {
   ]);
   return { customers, total };
 }
+
+/** Bulk insert (eval hook): one INSERT for all rows. Returns [{ id }] only. */
+export function createCustomers(rows) {
+  return prisma.customer.createManyAndReturn({
+    data: rows.map(({ name, email, passwordHash }) => ({ name, email, passwordHash })),
+    select: { id: true },
+  });
+}

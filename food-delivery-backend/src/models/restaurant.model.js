@@ -55,3 +55,13 @@ export function updateRestaurantName(id, name) {
 export function updateRestaurantPasswordHash(id, passwordHash) {
   return prisma.restaurant.update({ where: { id }, data: { passwordHash }, select: { id: true } });
 }
+
+/** Bulk insert (eval hook): one INSERT for all rows. Returns [{ id }] only. */
+export function createRestaurants(rows) {
+  return prisma.restaurant.createManyAndReturn({
+    data: rows.map(({ name, email, passwordHash, phone, address, lat, lng }) => ({
+      name, email, passwordHash, phone, address, lat, lng,
+    })),
+    select: { id: true },
+  });
+}

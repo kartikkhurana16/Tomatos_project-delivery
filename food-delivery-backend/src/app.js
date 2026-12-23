@@ -8,6 +8,7 @@ import restaurantRoutes from "./routes/restaurant.routes.js";
 import riderRoutes from "./routes/rider.routes.js";
 import orderRoutes from "./routes/order.routes.js";
 import paymentRoutes from "./routes/payment.routes.js";
+import evalRoutes from "./routes/eval.routes.js";
 
 const app = express();
 
@@ -33,6 +34,9 @@ app.use("/api/restaurants", restaurantRoutes);
 app.use("/api/riders", riderRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
+// Eval test hook: mounted only when EVAL_HOOKS_ENABLED is exactly "true" (never in production).
+// When off, the route does not exist and the normal 404 handler answers.
+if (env.EVAL_HOOKS_ENABLED) app.use("/api/eval", evalRoutes);
 
 // 4. Unknown routes -> 404
 app.use(notFoundHandler);

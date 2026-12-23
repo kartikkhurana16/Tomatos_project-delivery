@@ -53,3 +53,13 @@ export function updateDeliveryBoyName(id, name) {
 export function updateDeliveryBoyPasswordHash(id, passwordHash) {
   return prisma.deliveryBoy.update({ where: { id }, data: { passwordHash }, select: { id: true } });
 }
+
+/** Bulk insert (eval hook): one INSERT for all rows. Sets capacity. Returns [{ id, email, capacity }] only. */
+export function createDeliveryBoys(rows) {
+  return prisma.deliveryBoy.createManyAndReturn({
+    data: rows.map(({ name, email, passwordHash, phone, capacity }) => ({
+      name, email, passwordHash, phone, capacity,
+    })),
+    select: { id: true, email: true, capacity: true },
+  });
+}

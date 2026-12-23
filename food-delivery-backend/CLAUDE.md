@@ -46,6 +46,7 @@ src/
     rider.controller.js  RIDER handlers: the same auth set
     order.controller.js  /api/orders handlers: createOrder, getOrder, updateOrderStatus
     payment.controller.js /api/payments handler: paymentWebhook
+    eval.controller.js   /api/eval handler: createActors (eval hook)
   models/
     user.model.js        Prisma queries for the customers table
     admin.model.js       Prisma queries for the admins table
@@ -55,6 +56,8 @@ src/
                          except findOrderByCustomerAndKey -> requestHash, for the idempotency check);
                          runInTransaction, findOrderByIdForUpdate (row lock), updateOrderIfUnchanged
     payment-event.model.js Prisma queries for the payment_events table
+    (user/restaurant/delivery-boy models also have createCustomers / createRestaurants /
+    createDeliveryBoys: bulk createManyAndReturn for the eval hook)
   routes/
     user.routes.js       /api/users  (CUSTOMER)
     admin.routes.js      /api/admin  (ADMIN)
@@ -62,6 +65,7 @@ src/
     rider.routes.js      /api/riders (RIDER)
     order.routes.js      /api/orders
     payment.routes.js    /api/payments (signed webhook, no user login)
+    eval.routes.js       /api/eval (mounted only when EVAL_HOOKS_ENABLED=true, no login)
   services/
     auth.service.js      shared signup, login, refresh, logout, forgot/reset password (role passed in)
     user.service.js      role -> model map (accountModel), profile read/update, customer list
@@ -74,6 +78,7 @@ src/
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
+    eval.service.js      eval hook: bulk test accounts + normal sessions + rider start locations
   stores/
     store.utils.js       shared Redis helpers: namespacedKey, withRedis (-> 503), assertExecOk
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
@@ -90,6 +95,7 @@ src/
     order.validator.js   Idempotency-Key header, create-order body, order id, restaurant list query,
                          status-change body
     payment.validator.js payment webhook body
+    eval.validator.js    eval hook body (counts 0–500, near, rider_capacity 1–10)
     location.validator.js rider location body (lat ±85.05, lng ±180, JSON numbers only);
                          nearby-riders query (strict decimal strings, no coercion)
   utils/
@@ -120,7 +126,8 @@ Routes -> Middlewares -> Controllers -> Services -> Models -> PostgreSQL
 Each layer only calls the layer directly below it. Do not mix responsibilities.
 
 Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/users`, `/api/admin`,
-`/api/restaurants`, `/api/riders`, `/api/orders`, `/api/payments` -> 404 handler -> error handler (always last).
+`/api/restaurants`, `/api/riders`, `/api/orders`, `/api/payments`, `/api/eval` (only if
+`EVAL_HOOKS_ENABLED`) -> 404 handler -> error handler (always last).
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
 keep retrying in background) -> start rider cleanup job -> listen. SIGINT/SIGTERM close HTTP,
@@ -242,6 +249,24 @@ Rules:
   -> payment stored + mock full refund + REFUNDED; otherwise payment stored + PAID (status stays
   PLACED). 200 `{received, duplicate, order}`. No real payment or refund provider.
 - `validate()` also accepts `headers` (lowercase keys) -> `req.validated.headers`.
+
+### Eval test hook (`POST /api/eval/actors`)
+
+- Mounted in app.js only when `EVAL_HOOKS_ENABLED` is exactly `"true"`; otherwise the route does
+  not exist (normal 404). The server refuses to start with it on when `NODE_ENV=production`.
+  No JWT.
+- Body `{riders, restaurants, customers, near: {lat, lng}, rider_capacity}`: counts are JSON
+  integers 0–500 (default 0); `near` uses the location-ping lat/lng rules (default New Delhi
+  28.6139, 77.2090); `rider_capacity` 1–10 (default 2). Invalid -> 400.
+- One random password hashed once and shared (never returned/logged). Emails
+  `eval-<random batch>-<kind>-<n>@eval.test`, unique per call. One bulk INSERT per table
+  (`createManyAndReturn`). Restaurants and riders get a random point within 2 km of `near`
+  (and a fake phone). Tokens: the normal `createSession` (Redis session + JWT), 50 in parallel
+  at a time; no special case anywhere. Riders' start locations via `saveRiderLocation`, so they
+  start online and go offline after 60 s like anyone else.
+- 200, no wrapper: `{riders: [{id, token, capacity}], restaurants: [{id, token}],
+  customers: [{id, token}]}`. If Redis fails after the insert, the accounts stay in PostgreSQL
+  without sessions (503).
 
 ## Tokens and sessions (`token.service.js`)
 
@@ -398,6 +423,7 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 | ACCESS_TOKEN_MINUTES | default `90`                           |
 | REFRESH_TOKEN_DAYS   | default `7`                            |
 | CORS_ORIGIN          | default `http://localhost:5173`        |
+| EVAL_HOOKS_ENABLED   | optional; eval hook on only when exactly `true`; startup fails if `true` with NODE_ENV=production |
 | PAYMENT_WEBHOOK_SECRET | optional, at least 32 chars; HMAC key for `/api/payments/webhook` (unset -> 503) |
 | ADMIN_NAME / ADMIN_EMAIL / ADMIN_PASSWORD | only for `npm run create-admin` |
 
@@ -409,7 +435,8 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 - Named exports for middlewares, services and utilities; `app.js` and routers default-export.
 - Keep functions small and plain. No classes except `ApiError` and `ApiResponse`.
 - Do not add automated tests or testing libraries; endpoints are checked manually with Postman.
-- Never add test-only or debug routes to `app.js`.
+- Never add test-only or debug routes to `app.js`. The one exception is `/api/eval` (eval hook),
+  mounted only when `EVAL_HOOKS_ENABLED=true` and never in production.
 
 ## Development rules
 
