@@ -130,7 +130,8 @@ async function scheduleExpiry(offer) {
 }
 
 /**
- * Expiry job: lock the order, set the offer EXPIRED only if it is still PENDING (and its
+ * Expiry job: lock the order; if it is not READY (e.g. cancelled), do nothing. Otherwise set
+ * the offer EXPIRED only if it is still PENDING (and its
  * expiresAt has passed, by database time). If it was expired here, queue a new dispatch from
  * 5 km after the commit. Running it twice is harmless: the second run changes nothing.
  * Returns { expired }.
@@ -140,7 +141,9 @@ export async function expireOffer(offerId) {
   if (!offer) return { expired: false };
 
   const expired = await orderModel.runInTransaction(async (tx) => {
-    await orderModel.findOrderByIdForUpdate(offer.orderId, tx); // lock: order
+    const order = await orderModel.findOrderByIdForUpdate(offer.orderId, tx); // lock: order
+    // Cancelled (or otherwise no longer READY) order: do nothing, queue nothing.
+    if (!order || order.status !== "READY") return null;
     return offerModel.expireOfferIfPending(offerId, tx);
   });
   if (expired) await enqueueDispatch(offer.orderId);

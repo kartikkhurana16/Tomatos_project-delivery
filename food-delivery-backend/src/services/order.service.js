@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { ApiError } from "../utils/ApiError.js";
 import * as orderModel from "../models/order.model.js";
 import * as restaurantModel from "../models/restaurant.model.js";
+import * as offerModel from "../models/delivery-offer.model.js";
 import { assertTransitionAllowed, STATUS_TIMESTAMPS } from "./order-status.rules.js";
 import { createMockRefund } from "./payment.service.js";
 import { enqueueDispatch } from "../queues/dispatch.queue.js";
@@ -160,6 +161,12 @@ function changeStatusInTransaction(user, orderId, newStatus) {
     assertTransitionAllowed(user, order, newStatus);
 
     const data = { status: newStatus, [STATUS_TIMESTAMPS[newStatus]]: new Date() };
+    // Cancelling: the order's PENDING delivery offer is cancelled in this same transaction,
+    // under the order lock taken above, so no rider can accept it afterwards.
+    if (newStatus === "CANCELLED") {
+      await offerModel.cancelPendingOffersForOrder(orderId, tx);
+    }
+
     const refund = newStatus === "CANCELLED" && order.paymentStatus === "PAID";
     if (refund) {
       await createMockRefund(order, tx);

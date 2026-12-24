@@ -151,7 +151,8 @@ Dispatch jobs (queue `dispatch`, all safe to run twice; every add happens after 
   step + 1 (`moveToDelayed` + `DelayedError`). Any other result ends it (offered, assigned,
   cancelled, not READY). A thrown error ends it too; the sweep re-queues the order.
 - `expire-offer` `{offerId}`, jobId `expire-<offerId>`, delay 30 s, added after an offer is
-  created: lock order, PENDING -> EXPIRED only if expiresAt <= now() (DB time), then a new
+  created: lock order; order not READY (e.g. cancelled) -> nothing at all. Else
+  PENDING -> EXPIRED only if expiresAt <= now() (DB time), then a new
   dispatch (5 km). The missed rider is skipped for 2 minutes.
 - `sweep-orders`, BullMQ job scheduler `dispatch-sweep`, every 10 s (one per interval across
   instances): READY orders with no rider and no unexpired PENDING offer (max 500) are added
@@ -263,6 +264,8 @@ Rules:
   CANCELLED and DELIVERED are final. One transaction: `SELECT ... FOR UPDATE` on the order row,
   check the rules, then `UPDATE ... WHERE id AND status = <current> AND paymentStatus = <current>`
   setting the status and its timestamp (acceptedAt/readyAt/pickedUpAt/deliveredAt/cancelledAt).
+  Cancelling also sets the order's PENDING delivery offer to CANCELLED in the same transaction
+  (after the order lock), so it can no longer be accepted (409) and leaves the rider's list.
   Cancelling a PAID order also inserts one mock full refund and sets paymentStatus REFUNDED;
   a PENDING order is cancelled with no refund. 200 `{order}`.
 - Payment: a new order is PLACED + PENDING and waits there until payment succeeds.

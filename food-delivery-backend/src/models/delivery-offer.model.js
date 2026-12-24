@@ -112,3 +112,13 @@ export async function expireOfferIfPending(id, db = prisma) {
   );
   return rows[0] ?? null;
 }
+
+/**
+ * The order was cancelled: its PENDING offers -> CANCELLED (expired or not; respondedAt stays
+ * null, the rider never answered). Returns how many changed. Call with the order row locked.
+ */
+export function cancelPendingOffersForOrder(orderId, db = prisma) {
+  return db.$executeRaw`
+    UPDATE "delivery_offers" SET "status" = 'CANCELLED'
+    WHERE "orderId" = ${orderId}::uuid AND "status" = 'PENDING'`;
+}
