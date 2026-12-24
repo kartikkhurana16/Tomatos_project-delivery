@@ -136,3 +136,29 @@ export function findNearestRiders({ lat, lng, radiusKm, limit, excludeIds = [], 
     return limit === undefined ? riders : riders.slice(0, limit);
   });
 }
+
+/**
+ * Latest position and last ping of several riders in ONE round trip (pipeline: GEOPOS +
+ * ZMSCORE). Returns Map riderId -> { location: {lat, lng} | null, lastSeenAt: ms | null,
+ * online }. A rider removed by the cleanup job has neither.
+ */
+export function getRiderPositions(riderIds, nowMs = Date.now()) {
+  return withRedis(SERVICE, async () => {
+    const positions = new Map();
+    if (riderIds.length === 0) return positions;
+    const results = assertExecOk(
+      await redis.pipeline().geopos(GEO_KEY, ...riderIds).zmscore(LAST_SEEN_KEY, ...riderIds).exec(),
+    );
+    const [[, geo], [, lastSeen]] = results;
+    riderIds.forEach((riderId, i) => {
+      const point = geo[i]; // [lng, lat] or null
+      const seen = lastSeen[i] === null ? null : Number(lastSeen[i]);
+      positions.set(riderId, {
+        location: point ? { lat: Number(point[1]), lng: Number(point[0]) } : null,
+        lastSeenAt: seen,
+        online: seen !== null && nowMs - seen < RIDER_ONLINE_WINDOW_MS,
+      });
+    });
+    return positions;
+  });
+}

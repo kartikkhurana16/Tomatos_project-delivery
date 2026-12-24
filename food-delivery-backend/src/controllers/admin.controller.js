@@ -2,6 +2,7 @@ import { ApiResponse } from "../utils/ApiResponse.js";
 import * as authService from "../services/auth.service.js";
 import * as userService from "../services/user.service.js";
 import * as locationService from "../services/location.service.js";
+import * as supportService from "../services/support.service.js";
 
 // Handlers for /api/admin. Every handler works on ADMIN accounts (admins table).
 const ROLE = "ADMIN";
@@ -69,5 +70,13 @@ export async function listCustomers(req, res) {
 /** GET /riders/nearby?lat=&lng=&radiusKm= — online riders near a point, nearest first. Redis only. */
 export async function listNearbyRiders(req, res) {
   const result = await locationService.listNearbyRiders(req.validated.query);
+  new ApiResponse(200, result).send(res);
+}
+
+// ---- Orders --------------------------------------------------------------
+
+/** GET /orders/delays — unfinished orders: counts by delay reason + the late ones. */
+export async function listOrderDelays(req, res) {
+  const result = await supportService.listOrderDelays();
   new ApiResponse(200, result).send(res);
 }

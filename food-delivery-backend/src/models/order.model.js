@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "../config/db.js";
 
 /*
@@ -168,4 +169,36 @@ export async function findOrderIdsNeedingDispatch(limit, db = prisma) {
     ORDER BY o."readyAt" ASC NULLS LAST
     LIMIT ${limit}::int`;
   return rows.map((row) => row.id);
+}
+
+/*
+ * Rows for support facts, one query for any number of orders: the order's own columns, plus
+ * paidAt (first payment.succeeded event), riderAssignedAt (the ACCEPTED offer's respondedAt)
+ * and dbNow (database time, so every elapsed time uses one clock).
+ */
+function supportRows(where, limit) {
+  return prisma.$queryRaw`
+    SELECT o."id", o."status", o."paymentStatus", o."riderId",
+      o."pickupLat", o."pickupLng", o."deliveryLat", o."deliveryLng",
+      o."createdAt", o."acceptedAt", o."readyAt", o."pickedUpAt", o."deliveredAt", o."cancelledAt",
+      (SELECT min(pe."createdAt") FROM "payment_events" pe
+        WHERE pe."orderId" = o."id" AND pe."type" = 'payment.succeeded') AS "paidAt",
+      (SELECT f."respondedAt" FROM "delivery_offers" f
+        WHERE f."orderId" = o."id" AND f."status" = 'ACCEPTED' LIMIT 1) AS "riderAssignedAt",
+      now() AS "dbNow"
+    FROM "orders" o
+    WHERE ${where}
+    ORDER BY o."createdAt" ASC
+    LIMIT ${limit}::int`;
+}
+
+/** Support row for one order, or null. */
+export async function findSupportRowById(id) {
+  const rows = await supportRows(Prisma.sql`o."id" = ${id}::uuid`, 1);
+  return rows[0] ?? null;
+}
+
+/** Support rows for unfinished orders (not DELIVERED / CANCELLED), oldest first. */
+export function findActiveSupportRows(limit) {
+  return supportRows(Prisma.sql`o."status" NOT IN ('DELIVERED', 'CANCELLED')`, limit);
 }

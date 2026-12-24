@@ -25,4 +25,7 @@ router.get("/users", ...adminOnly, validate({ query: listUsersQuerySchema }), ad
 
 router.get("/riders/nearby", ...adminOnly, validate({ query: nearbyRidersQuerySchema }), adminController.listNearbyRiders);
 
+// Delay view: one database query + one Redis call for all unfinished orders.
+router.get("/orders/delays", ...adminOnly, adminController.listOrderDelays);
+
 export default router;

@@ -82,6 +82,9 @@ src/
     location.service.js  rider location ping, isRiderOnline, removeStaleRiders, listNearbyRiders (admin)
     dispatch.service.js  createOfferForOrder(orderId, radiusKm): offer a READY order to one rider
     offer.service.js     rider offers: listOffers, acceptOffer, rejectOffer
+    support.service.js   read-only order facts: getOrderSupportFacts(orderId) (support chatbot),
+                         listOrderDelays() (admin); 1 SQL query + 1 Redis pipeline for any count
+    order-delay.rules.js ALL delay rules + limits (getDelayReason, first match wins), pure
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s) for all three
@@ -111,6 +114,7 @@ src/
   utils/
     ApiError.js          ApiError class + helpers
     ApiResponse.js       ApiResponse class for success responses
+    eta.js               pure: haversineKm, travelMinutes (x1.3 road factor, 20 km/h), calculateEtaMinutes
   app.js                 builds the Express app (does not listen)
   server.js              connects Postgres, then Redis, starts HTTP, graceful shutdown
 ```
@@ -221,6 +225,7 @@ address, lat, lng, description?}`, rider body `{name, email, password, phone, ve
 | GET / PATCH `/me`             | CUSTOMER; PATCH `{name}` only     | ADMIN; PATCH `{name}` only            |
 | GET `/users?page=&limit=`     | —                                 | ADMIN; customers, paginated (limit ≤ 100) |
 | GET `/riders/nearby?lat=&lng=&radiusKm=` | —                      | ADMIN; online riders nearby (below) |
+| GET `/orders/delays`          | —                                 | ADMIN; delay counts + late orders (below) |
 
 Rules:
 - signup always sets the group's role; any `role` in the body is ignored. Duplicate email -> 409
@@ -359,6 +364,29 @@ use database time. Locks always order row, then rider row (same as dispatch: no 
   After commit, a new dispatch job from 5 km (jobId `dispatch-<orderId>`); dispatch skips this
   rider for 2 minutes. 200 `{offer_id, order_id, status}`.
 - Unknown offer -> 404; another rider's offer -> 403 (checked before the transaction).
+
+### Order support facts and delays
+
+`getOrderSupportFacts(orderId)` (support.service.js, no route yet; 404 if missing) ->
+`{order_id, status, payment_status, rider_assigned, rider_distance_km, eta_minutes, is_late,
+delay_reason, minutes_in_current_stage}`. Read-only.
+- Elapsed times use database time (`now()` from the same query); paid time = first
+  `payment.succeeded` event; rider assigned time = the ACCEPTED offer's respondedAt.
+- Rider position/last ping from Redis (GEOPOS + ZMSCORE in one pipeline); online = ping < 60 s.
+- rider_distance_km: straight line to the next stop (restaurant while READY, customer once
+  PICKED_UP), 2 decimals; null otherwise or without a rider location.
+- eta_minutes (`calculateEtaMinutes`, utils/eta.js): READY with rider = rider->restaurant +
+  restaurant->customer + 2 min; PICKED_UP = rider->customer; distance x1.3 at 20 km/h, rounded
+  up, min 1; null without a rider location or in other statuses.
+- delay_reason (order-delay.rules.js, first match): PAYMENT_PENDING (PLACED unpaid > 5 min),
+  RESTAURANT_NOT_ACCEPTED (PLACED, paid > 5 min ago), KITCHEN_DELAY (ACCEPTED > 20 min),
+  NO_RIDER_AVAILABLE (READY no rider > 2 min), RIDER_OFFLINE (READY/PICKED_UP with rider, no
+  ping for 60 s), RIDER_LATE_TO_PICKUP (READY, assigned > 10 min ago), DELIVERY_DELAY
+  (PICKED_UP longer than expected restaurant->customer time + 10 min), else NOT_LATE
+  (also every finished order). is_late = reason != NOT_LATE.
+- GET `/api/admin/orders/delays` (ADMIN): unfinished orders only (max 1000, oldest first) ->
+  200 `{counts: {<every reason>: n}, late_orders: [facts, longest in stage first],
+  checked_orders, truncated}`. One SQL query + one Redis call in total. Redis down -> 503.
 
 ### Nearest riders
 
