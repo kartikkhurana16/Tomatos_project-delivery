@@ -5,6 +5,8 @@ export const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   DATABASE_URL: z.string({ error: "DATABASE_URL is required" }).min(1, "DATABASE_URL is required"),
+  // Migrations only (read by the Prisma CLI through directUrl in schema.prisma); the app never uses it.
+  DIRECT_URL: z.string().min(1).optional(),
   REDIS_URL: z.string({ error: "REDIS_URL is required" }).min(1, "REDIS_URL is required"),
   // Optional: put auth data (sessions, reset tokens) on its own Redis. Defaults to REDIS_URL.
   AUTH_REDIS_URL: z.string().min(1).optional(),

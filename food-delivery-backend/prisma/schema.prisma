@@ -3,8 +3,11 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  // App: Supabase transaction pooler (port 6543, ?pgbouncer=true&connection_limit=10).
+  url       = env("DATABASE_URL")
+  // Migrations only (migrate deploy / diff): the session connection on port 5432.
+  directUrl = env("DIRECT_URL")
 }
 
 // Each kind of account has its own table (the table is the role).

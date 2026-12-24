@@ -103,9 +103,17 @@ export async function listOrdersByRestaurant({ restaurantId, status, skip, take 
  * Without one they use the shared client.
  */
 
+/*
+ * Every transaction in the app (orders, payments, offers, dispatch) runs through here.
+ * maxWait: how long to wait for a free pool connection (Prisma default 2 s, too short when a
+ * burst of requests queues for the 10 pool connections). timeout: how long the transaction may
+ * run before Prisma rolls it back (default 5 s; each query is a 100-350 ms round trip).
+ */
+const TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 15_000 };
+
 /** Run `fn(tx)` in one database transaction. Pass `tx` as `db` to the functions below. */
 export function runInTransaction(fn) {
-  return prisma.$transaction(fn);
+  return prisma.$transaction(fn, TRANSACTION_OPTIONS);
 }
 
 /**

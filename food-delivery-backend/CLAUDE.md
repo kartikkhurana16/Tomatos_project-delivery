@@ -20,6 +20,7 @@ npm start              # start normally
 npm run create-admin   # create the first admin from ADMIN_EMAIL / ADMIN_PASSWORD in .env
 npx prisma migrate deploy   # apply pending migrations (never resets data)
 npx prisma generate         # regenerate the Prisma client after schema changes
+node scripts/dispatch-race.js [--riders 20] [--orders 60]   # dispatch concurrency check (server running)
 ```
 
 Database safety: never reset the database, drop data or run `prisma migrate reset` /
@@ -184,6 +185,10 @@ Dispatch jobs (queue `dispatch`, all safe to run twice; every add happens after 
   repeated webhook cannot be stored twice), orderId (FK, RESTRICT, indexed), type, amount (paise).
   Types: `payment.succeeded` (from the webhook) and `refund` (mock; id `refund:<orderId>`, so at
   most one refund per order). Webhook event ids may not contain `:`.
+- Connections: the app uses the transaction pooler (no session features: no advisory locks,
+  LISTEN/NOTIFY or session-level SET; row locks only inside transactions). Every transaction
+  goes through `runInTransaction` (order.model.js): maxWait 10 s, timeout 15 s. The dispatch
+  worker runs at most 5 jobs at once, leaving pool connections for HTTP requests.
 - Migrations are additive: generate SQL with `prisma migrate diff --from-schema-datasource
   ... --to-schema-datamodel ... --script`, review it, save it as a new migration folder, then
   `migrate deploy`. Avoid `migrate dev` (it can offer a reset).
@@ -463,7 +468,8 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 |----------------------|----------------------------------------|
 | PORT                 | default `3000`                         |
 | NODE_ENV             | `development` / `production` / `test`, default `development`. `env.IS_DEVELOPMENT` is true only when it is explicitly `development` |
-| DATABASE_URL         | required                               |
+| DATABASE_URL         | required. Supabase transaction pooler: port 6543, `?pgbouncer=true&connection_limit=10` |
+| DIRECT_URL           | Supabase session connection (port 5432); used only by the Prisma CLI for migrations (`directUrl`) |
 | REDIS_URL            | required (`rediss://` for TLS)         |
 | AUTH_REDIS_URL       | optional; separate Redis for auth data, defaults to `REDIS_URL` |
 | JWT_SECRET           | required, at least 32 chars            |
