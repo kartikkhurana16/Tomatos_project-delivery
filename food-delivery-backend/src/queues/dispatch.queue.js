@@ -28,9 +28,14 @@ function getQueue() {
   return queue;
 }
 
-/** Add a dispatch job for one order. Throws if Redis is unreachable. */
-export async function enqueueDispatch(orderId) {
-  await getQueue().add("dispatch-order", { orderId }, { jobId: `dispatch-${orderId}` });
+/**
+ * Add a dispatch job for one order. Throws if Redis is unreachable.
+ * afterOfferId (after a reject) gives the job its own id, so it is never swallowed by the
+ * order's earlier job that may still be finishing.
+ */
+export async function enqueueDispatch(orderId, { afterOfferId } = {}) {
+  const jobId = afterOfferId ? `dispatch-${orderId}-after-${afterOfferId}` : `dispatch-${orderId}`;
+  await getQueue().add("dispatch-order", { orderId }, { jobId });
 }
 
 export async function closeDispatchQueue() {

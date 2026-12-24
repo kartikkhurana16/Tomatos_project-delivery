@@ -1,6 +1,7 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
 import * as authService from "../services/auth.service.js";
 import * as locationService from "../services/location.service.js";
+import * as offerService from "../services/offer.service.js";
 
 // Handlers for /api/riders. Every handler works on RIDER accounts (delivery_boys table).
 const ROLE = "RIDER";
@@ -45,4 +46,21 @@ export async function resetPassword(req, res) {
 export async function updateLocation(req, res) {
   await locationService.updateRiderLocation(req.user.id, req.validated.body);
   new ApiResponse(200, { ok: true }).send(res);
+}
+
+/** GET /:id/offers — own id only. Unexpired PENDING offers. */
+export async function listOffers(req, res) {
+  new ApiResponse(200, await offerService.listOffers(req.user.id)).send(res);
+}
+
+/** POST /:id/offers/:offerId/accept — own id only. 200 { order }. */
+export async function acceptOffer(req, res) {
+  const result = await offerService.acceptOffer(req.user.id, req.validated.params.offerId);
+  new ApiResponse(200, result).send(res);
+}
+
+/** POST /:id/offers/:offerId/reject — own id only. 200 { offer_id, order_id, status }. */
+export async function rejectOffer(req, res) {
+  const result = await offerService.rejectOffer(req.user.id, req.validated.params.offerId);
+  new ApiResponse(200, result).send(res);
 }

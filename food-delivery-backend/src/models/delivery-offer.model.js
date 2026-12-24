@@ -59,3 +59,42 @@ export async function createOffer({ orderId, riderId, ttlSeconds }, db = prisma)
   );
   return rows[0];
 }
+
+/** One offer by id, plus isLive = expiresAt later than database time. Null if missing. */
+export async function findOfferById(id, db = prisma) {
+  const rows = await db.$queryRawUnsafe(
+    `SELECT ${OFFER_COLUMNS}, ("expiresAt" > now()) AS "isLive" FROM "delivery_offers" WHERE "id" = $1::uuid`,
+    id,
+  );
+  return rows[0] ?? null;
+}
+
+/** A rider's PENDING offers that have not expired (database time), oldest first. */
+export function findLiveOffersForRider(riderId, db = prisma) {
+  return db.$queryRaw`
+    SELECT "id", "orderId" FROM "delivery_offers"
+    WHERE "riderId" = ${riderId}::uuid AND "status" = 'PENDING' AND "expiresAt" > now()
+    ORDER BY "offeredAt"`;
+}
+
+/** PENDING and unexpired -> ACCEPTED (respondedAt = now()). Returns the offer, or null if not changed. */
+export async function acceptOfferIfPending(id, db = prisma) {
+  const rows = await db.$queryRawUnsafe(
+    `UPDATE "delivery_offers" SET "status" = 'ACCEPTED', "respondedAt" = now()
+     WHERE "id" = $1::uuid AND "status" = 'PENDING' AND "expiresAt" > now()
+     RETURNING ${OFFER_COLUMNS}`,
+    id,
+  );
+  return rows[0] ?? null;
+}
+
+/** PENDING -> REJECTED (respondedAt = now()). Returns the offer, or null if it was not PENDING. */
+export async function rejectOfferIfPending(id, db = prisma) {
+  const rows = await db.$queryRawUnsafe(
+    `UPDATE "delivery_offers" SET "status" = 'REJECTED', "respondedAt" = now()
+     WHERE "id" = $1::uuid AND "status" = 'PENDING'
+     RETURNING ${OFFER_COLUMNS}`,
+    id,
+  );
+  return rows[0] ?? null;
+}

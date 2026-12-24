@@ -60,14 +60,14 @@ export function requireRole(...roles) {
  *
  * Usage: requireSelf("id")  ->  /api/riders/:id/location only for that rider
  */
-export function requireSelf(param) {
+export function requireSelf(param, message = "You can only update your own location") {
   return (req, _res, next) => {
     if (!req.user) {
       throw ApiError.unauthorized("Authentication required");
     }
     const value = req.params[param];
     if (typeof value !== "string" || value.toLowerCase() !== req.user.id.toLowerCase()) {
-      throw ApiError.forbidden("You can only update your own location");
+      throw ApiError.forbidden(message);
     }
     next();
   };

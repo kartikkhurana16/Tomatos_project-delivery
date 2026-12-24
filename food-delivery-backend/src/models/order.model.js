@@ -131,3 +131,16 @@ export async function updateOrderIfUnchanged({ id, status, paymentStatus }, data
   });
   return rows[0] ?? null;
 }
+
+/**
+ * Set riderId on a READY order that has no rider yet. Returns the order, or null if it was not
+ * READY or already had a rider. Status is not changed.
+ */
+export async function assignRiderIfUnassigned(id, riderId, db = prisma) {
+  const rows = await db.order.updateManyAndReturn({
+    where: { id, status: "READY", riderId: null },
+    data: { riderId },
+    select: publicFields,
+  });
+  return rows[0] ?? null;
+}

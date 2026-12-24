@@ -79,6 +79,8 @@ src/
                          the PAID requirement for ACCEPTED, the timestamp column per status
     payment.service.js   payment webhook handling, mock full refund (createMockRefund)
     location.service.js  rider location ping, isRiderOnline, removeStaleRiders, listNearbyRiders (admin)
+    dispatch.service.js  createOfferForOrder(orderId, radiusKm): offer a READY order to one rider
+    offer.service.js     rider offers: listOffers, acceptOffer, rejectOffer
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s): runs
@@ -102,6 +104,7 @@ src/
                          status-change body
     payment.validator.js payment webhook body
     eval.validator.js    eval hook body (counts 0–500, near, rider_capacity 1–10)
+    offer.validator.js   rider offer params (:id, :offerId UUIDs)
     location.validator.js rider location body (lat ±85.05, lng ±180, JSON numbers only);
                          nearby-riders query (strict decimal strings, no coercion)
   utils/
@@ -319,6 +322,22 @@ Rules:
   Redis does not roll back a MULTI, so a failed pair may leave one write applied.
 - 200 `{ok: true}`. Not built yet: dispatch, offers, SSE/WebSocket.
 
+### Rider offers (`/api/riders/:id/offers...`)
+
+RIDER, own `:id` only (`requireSelf`, else 403). Ids must be UUIDs (400). All expiry checks
+use database time. Locks always order row, then rider row (same as dispatch: no deadlocks).
+- GET `/:id/offers` -> 200 exactly `{offers: [{offer_id, order_id}]}`: PENDING and expiresAt > now().
+- POST `/:id/offers/:offerId/accept` -> one transaction: lock order, lock rider, re-read the
+  offer. Already ACCEPTED by this rider (order.riderId = rider) -> 200 again (repeat).
+  EXPIRED, or PENDING past expiresAt -> 409 `OFFER_EXPIRED`; REJECTED/CANCELLED -> 409;
+  order not READY or has a rider -> 409; rider activeOrders >= capacity -> 409. Otherwise offer
+  ACCEPTED (+ respondedAt) and order.riderId set together; status stays READY. 200 `{order}`.
+- POST `/:id/offers/:offerId/reject` -> lock order; PENDING -> REJECTED (+ respondedAt);
+  already REJECTED -> 200 again; EXPIRED -> 409 `OFFER_EXPIRED`; ACCEPTED/CANCELLED -> 409.
+  After commit, a new dispatch job (jobId `dispatch-<orderId>-after-<offerId>`); dispatch
+  skips this rider for 2 minutes. 200 `{offer_id, order_id, status}`.
+- Unknown offer -> 404; another rider's offer -> 403 (checked before the transaction).
+
 ### Nearest riders
 
 - `findNearestRiders({lat, lng, radiusKm, limit?, excludeIds?})` (location.store.js, for dispatch
@@ -462,5 +481,5 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 
 ## Not built yet
 
-Email delivery, rate limiting, rider assignment (riderId is never set by any route yet),
+Email delivery, rate limiting, 
 a real payment/refund provider, offer accept/reject, offer expiry, job retries, restaurant and food management (menu).
