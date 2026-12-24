@@ -3,6 +3,7 @@ import * as orderModel from "../models/order.model.js";
 import * as deliveryBoyModel from "../models/delivery-boy.model.js";
 import * as offerModel from "../models/delivery-offer.model.js";
 import { findNearestRiders } from "../stores/location.store.js";
+import { enqueueDispatch, enqueueDispatchMany, enqueueOfferExpiry } from "../queues/dispatch.queue.js";
 
 /*
  * Dispatch: offer a READY order to one nearby rider.
@@ -14,6 +15,14 @@ import { findNearestRiders } from "../stores/location.store.js";
 export const OFFER_TTL_SECONDS = 30;
 export const DECLINE_COOLDOWN_MINUTES = 2; // riders who rejected/missed this order are skipped
 export const DEFAULT_DISPATCH_RADIUS_KM = 5;
+
+// No rider found: retry every 3 s, first at 5 km, then 8 km, then 12 km forever (until the order
+// is assigned or cancelled). Step = how many searches this retry chain has already made.
+export const NO_RIDER_RETRY_DELAY_MS = 3_000;
+const RADIUS_BY_STEP_KM = [5, 8, 12];
+export const radiusForStep = (step) => RADIUS_BY_STEP_KM[Math.min(step, RADIUS_BY_STEP_KM.length - 1)];
+
+const SWEEP_BATCH = 500; // most orders re-queued per sweep
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -96,10 +105,55 @@ export async function createOfferForOrder(orderId, radiusKm = DEFAULT_DISPATCH_R
       if (!offerModel.isUniqueViolation(err)) throw err;
       return { result: DISPATCH_RESULT.OFFER_PENDING, offer: await offerModel.findPendingOfferForOrder(orderId) };
     }
+    if (attempt.result === DISPATCH_RESULT.OFFERED) {
+      await scheduleExpiry(attempt.offer); // after the commit
+      return { result: attempt.result, offer: attempt.offer };
+    }
     if (attempt.result !== "RIDER_UNAVAILABLE") {
       return { result: attempt.result, offer: attempt.offer ?? null };
     }
     // Rider became full or inactive since step 3: try the next one.
   }
   return { result: DISPATCH_RESULT.NO_RIDER_AVAILABLE, offer: null };
+}
+
+/**
+ * Queue the offer's expiry check, OFFER_TTL_SECONDS after the commit. If Redis fails here the
+ * offer still exists; once it is overdue the sweep re-queues the order and dispatch expires it.
+ */
+async function scheduleExpiry(offer) {
+  try {
+    await enqueueOfferExpiry(offer.id, OFFER_TTL_SECONDS * 1000);
+  } catch (err) {
+    console.error(`Could not queue expiry for offer ${offer.id}: ${err.message}`);
+  }
+}
+
+/**
+ * Expiry job: lock the order, set the offer EXPIRED only if it is still PENDING (and its
+ * expiresAt has passed, by database time). If it was expired here, queue a new dispatch from
+ * 5 km after the commit. Running it twice is harmless: the second run changes nothing.
+ * Returns { expired }.
+ */
+export async function expireOffer(offerId) {
+  const offer = await offerModel.findOfferById(offerId);
+  if (!offer) return { expired: false };
+
+  const expired = await orderModel.runInTransaction(async (tx) => {
+    await orderModel.findOrderByIdForUpdate(offer.orderId, tx); // lock: order
+    return offerModel.expireOfferIfPending(offerId, tx);
+  });
+  if (expired) await enqueueDispatch(offer.orderId);
+  return { expired: Boolean(expired) };
+}
+
+/**
+ * Sweep job: re-queue READY orders with no rider and no unexpired PENDING offer. Orders that
+ * already have a dispatch job (e.g. a retry chain) keep it: the add is ignored (same job id).
+ * Returns the number of orders found.
+ */
+export async function requeueStuckOrders() {
+  const orderIds = await orderModel.findOrderIdsNeedingDispatch(SWEEP_BATCH);
+  await enqueueDispatchMany(orderIds);
+  return orderIds.length;
 }

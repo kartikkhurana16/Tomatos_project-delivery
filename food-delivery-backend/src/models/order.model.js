@@ -144,3 +144,20 @@ export async function assignRiderIfUnassigned(id, riderId, db = prisma) {
   });
   return rows[0] ?? null;
 }
+
+/**
+ * Ids of READY orders with no rider and no unexpired PENDING offer (database time),
+ * oldest READY first. Used by the dispatch sweep.
+ */
+export async function findOrderIdsNeedingDispatch(limit, db = prisma) {
+  const rows = await db.$queryRaw`
+    SELECT o."id" FROM "orders" o
+    WHERE o."status" = 'READY' AND o."riderId" IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM "delivery_offers" f
+        WHERE f."orderId" = o."id" AND f."status" = 'PENDING' AND f."expiresAt" > now()
+      )
+    ORDER BY o."readyAt" ASC NULLS LAST
+    LIMIT ${limit}::int`;
+  return rows.map((row) => row.id);
+}

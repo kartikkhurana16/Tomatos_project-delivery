@@ -86,7 +86,7 @@ export async function rejectOffer(riderId, offerId) {
   });
 
   try {
-    await enqueueDispatch(orderId, { afterOfferId: offerId });
+    await enqueueDispatch(orderId); // a new search from 5 km
   } catch (err) {
     console.error(`Could not queue dispatch for order ${orderId}: ${err.message}`);
   }

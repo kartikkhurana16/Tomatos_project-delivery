@@ -98,3 +98,17 @@ export async function rejectOfferIfPending(id, db = prisma) {
   );
   return rows[0] ?? null;
 }
+
+/**
+ * PENDING -> EXPIRED, only if expiresAt has passed (database time). Returns the offer, or null
+ * if it was not changed (already answered/expired, or not overdue yet).
+ */
+export async function expireOfferIfPending(id, db = prisma) {
+  const rows = await db.$queryRawUnsafe(
+    `UPDATE "delivery_offers" SET "status" = 'EXPIRED'
+     WHERE "id" = $1::uuid AND "status" = 'PENDING' AND "expiresAt" <= now()
+     RETURNING ${OFFER_COLUMNS}`,
+    id,
+  );
+  return rows[0] ?? null;
+}

@@ -41,8 +41,8 @@ src/
                          connectRedis / disconnectRedis handle all of them
     queue.js             BullMQ's own Redis connections (producer: fast-fail; worker: maxRetriesPerRequest null)
   queues/
-    dispatch.queue.js    BullMQ queue "dispatch": enqueueDispatch(orderId) (jobId dispatch-<orderId>,
-                         attempts 1, finished jobs deleted), closeDispatchQueue
+    dispatch.queue.js    BullMQ queue "dispatch" (jobs below): enqueueDispatch(Many), enqueueOfferExpiry,
+                         scheduleDispatchSweep, closeDispatchQueue. attempts 1, finished jobs deleted
   controllers/
     user.controller.js   CUSTOMER handlers: signup, login, refresh, logout, forgot/reset password, getMe, updateMe
     admin.controller.js  ADMIN handlers: the same set + listCustomers
@@ -83,8 +83,8 @@ src/
     offer.service.js     rider offers: listOffers, acceptOffer, rejectOffer
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
-    dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s): runs
-                         createOfferForOrder(orderId, 5); started/closed by server.js
+    dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s) for all three
+                         dispatch job types; registers the sweep; started/closed by server.js
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
     eval.service.js      eval hook: bulk test accounts + normal sessions + rider start locations
   stores/
@@ -143,9 +143,23 @@ keep retrying in background) -> start rider cleanup job -> start dispatch worker
 SIGINT/SIGTERM close HTTP, stop the cleanup job, close the dispatch worker (waits for running
 jobs) and queue, then close Prisma and Redis.
 
-Dispatch jobs: when `POST /api/orders/:id/status` moves an order to READY, `order.service`
-adds a dispatch job AFTER the transaction commits. If adding fails (Redis down), the error is
-logged and the request still returns 200 (the status change is saved); no retry yet.
+Dispatch jobs (queue `dispatch`, all safe to run twice; every add happens after a commit):
+- `dispatch-order` `{orderId, step}`, jobId `dispatch-<orderId>`: ONE per order, so there is
+  never a second retry chain (adding while one is waiting/delayed/running is ignored). Added
+  on READY, after a reject, after an expiry, and by the sweep; a new job starts at step 0.
+  Radius by step: 5, 8, then 12 km forever. No rider -> the same job is re-delayed 3 s with
+  step + 1 (`moveToDelayed` + `DelayedError`). Any other result ends it (offered, assigned,
+  cancelled, not READY). A thrown error ends it too; the sweep re-queues the order.
+- `expire-offer` `{offerId}`, jobId `expire-<offerId>`, delay 30 s, added after an offer is
+  created: lock order, PENDING -> EXPIRED only if expiresAt <= now() (DB time), then a new
+  dispatch (5 km). The missed rider is skipped for 2 minutes.
+- `sweep-orders`, BullMQ job scheduler `dispatch-sweep`, every 10 s (one per interval across
+  instances): READY orders with no rider and no unexpired PENDING offer (max 500) are added
+  with `addBulk` under their usual jobId, so existing chains are untouched. Not logged.
+- If adding a job fails (Redis down), the error is logged and the request still succeeds;
+  the sweep picks the order up later.
+- Cost: an order with no rider is searched every ~3-4 s forever (DB + Redis), which counts
+  against the Upstash command limit.
 
 ## Where data lives
 
@@ -334,8 +348,8 @@ use database time. Locks always order row, then rider row (same as dispatch: no 
   ACCEPTED (+ respondedAt) and order.riderId set together; status stays READY. 200 `{order}`.
 - POST `/:id/offers/:offerId/reject` -> lock order; PENDING -> REJECTED (+ respondedAt);
   already REJECTED -> 200 again; EXPIRED -> 409 `OFFER_EXPIRED`; ACCEPTED/CANCELLED -> 409.
-  After commit, a new dispatch job (jobId `dispatch-<orderId>-after-<offerId>`); dispatch
-  skips this rider for 2 minutes. 200 `{offer_id, order_id, status}`.
+  After commit, a new dispatch job from 5 km (jobId `dispatch-<orderId>`); dispatch skips this
+  rider for 2 minutes. 200 `{offer_id, order_id, status}`.
 - Unknown offer -> 404; another rider's offer -> 403 (checked before the transaction).
 
 ### Nearest riders
@@ -482,4 +496,4 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 ## Not built yet
 
 Email delivery, rate limiting, 
-a real payment/refund provider, offer accept/reject, offer expiry, job retries, restaurant and food management (menu).
+a real payment/refund provider, restaurant and food management (menu).
