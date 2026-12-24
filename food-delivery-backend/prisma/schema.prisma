@@ -63,6 +63,7 @@ model DeliveryBoy {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   orders        Order[]
+  offers        DeliveryOffer[]
 
   @@map("delivery_boys")
 }
@@ -116,6 +117,7 @@ model Order {
   restaurant    Restaurant     @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
   rider         DeliveryBoy?   @relation(fields: [riderId], references: [id], onDelete: Restrict)
   paymentEvents PaymentEvent[]
+  offers        DeliveryOffer[]
 
   // Also serves as the customerId index (customerId is its first column).
   @@unique([customerId, idempotencyKey])
@@ -139,4 +141,35 @@ model PaymentEvent {
 
   @@index([orderId])
   @@map("payment_events")
+}
+
+// ---- Delivery offers ---------------------------------------------------------
+
+enum OfferStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+// An offer of one order to one rider. Two partial unique indexes on orderId (at most one
+// PENDING and at most one ACCEPTED offer per order) exist in the migration SQL only:
+// Prisma 6 cannot express partial indexes, so `migrate diff` will propose dropping
+// "delivery_offers_one_pending_per_order" and "delivery_offers_one_accepted_per_order".
+// Remove those DROP INDEX lines from any future generated migration.
+model DeliveryOffer {
+  id          String      @id @default(uuid()) @db.Uuid
+  orderId     String      @db.Uuid
+  riderId     String      @db.Uuid
+  status      OfferStatus @default(PENDING)
+  offeredAt   DateTime    @default(now())
+  expiresAt   DateTime
+  respondedAt DateTime?
+
+  order Order       @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  rider DeliveryBoy @relation(fields: [riderId], references: [id], onDelete: Restrict)
+
+  @@index([riderId, status])
+  @@map("delivery_offers")
 }

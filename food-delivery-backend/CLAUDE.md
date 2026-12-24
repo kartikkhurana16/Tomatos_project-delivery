@@ -1,7 +1,7 @@
 # Food Delivery Backend
 
 Node.js 20+, Express 5, JavaScript ES Modules (no TypeScript).
-Dependencies: express, zod, jsonwebtoken, dotenv, cors, @prisma/client@6, ioredis, bcrypt.
+Dependencies: express, zod, jsonwebtoken, dotenv, cors, @prisma/client@6, ioredis, bcrypt, bullmq.
 Dev: nodemon, prisma@6. PostgreSQL (Supabase) via Prisma, Redis (Upstash, TLS) via ioredis.
 Testing is done manually with Postman (no automated test suite).
 
@@ -39,6 +39,10 @@ src/
     db.js                the one shared Prisma client
     redis.js             Redis connections: getRedisClient(name, url), one client per distinct URL;
                          connectRedis / disconnectRedis handle all of them
+    queue.js             BullMQ's own Redis connections (producer: fast-fail; worker: maxRetriesPerRequest null)
+  queues/
+    dispatch.queue.js    BullMQ queue "dispatch": enqueueDispatch(orderId) (jobId dispatch-<orderId>,
+                         attempts 1, finished jobs deleted), closeDispatchQueue
   controllers/
     user.controller.js   CUSTOMER handlers: signup, login, refresh, logout, forgot/reset password, getMe, updateMe
     admin.controller.js  ADMIN handlers: the same set + listCustomers
@@ -77,6 +81,8 @@ src/
     location.service.js  rider location ping, isRiderOnline, removeStaleRiders, listNearbyRiders (admin)
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
+    dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s): runs
+                         createOfferForOrder(orderId, 5); started/closed by server.js
     token.service.js     JWT, session, refresh/reset token logic (storage via auth.store)
     eval.service.js      eval hook: bulk test accounts + normal sessions + rider start locations
   stores/
@@ -130,8 +136,13 @@ Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/user
 `EVAL_HOOKS_ENABLED`) -> 404 handler -> error handler (always last).
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
-keep retrying in background) -> start rider cleanup job -> listen. SIGINT/SIGTERM close HTTP,
-stop the cleanup job, then close Prisma and Redis.
+keep retrying in background) -> start rider cleanup job -> start dispatch worker -> listen.
+SIGINT/SIGTERM close HTTP, stop the cleanup job, close the dispatch worker (waits for running
+jobs) and queue, then close Prisma and Redis.
+
+Dispatch jobs: when `POST /api/orders/:id/status` moves an order to READY, `order.service`
+adds a dispatch job AFTER the transaction commits. If adding fails (Redis down), the error is
+logged and the request still returns 200 (the status change is saved); no retry yet.
 
 ## Where data lives
 
@@ -452,4 +463,4 @@ do not read `process.env` elsewhere (except `scripts/create-admin.js` for ADMIN_
 ## Not built yet
 
 Email delivery, rate limiting, rider assignment (riderId is never set by any route yet),
-a real payment/refund provider, dispatch, restaurant and food management (menu), background workers.
+a real payment/refund provider, offer accept/reject, offer expiry, job retries, restaurant and food management (menu).

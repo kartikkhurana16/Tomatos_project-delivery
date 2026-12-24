@@ -4,6 +4,7 @@ import * as orderModel from "../models/order.model.js";
 import * as restaurantModel from "../models/restaurant.model.js";
 import { assertTransitionAllowed, STATUS_TIMESTAMPS } from "./order-status.rules.js";
 import { createMockRefund } from "./payment.service.js";
+import { enqueueDispatch } from "../queues/dispatch.queue.js";
 
 // Postgres INTEGER limit is ~₹2.1 crore; orders are capped well below it.
 const MAX_ORDER_TOTAL = 100000000; // paise = ₹10,00,000
@@ -137,6 +138,21 @@ export async function listRestaurantOrders(restaurantId, { status, page, limit }
  * If anything fails, nothing is saved.
  */
 export async function updateOrderStatus(user, orderId, newStatus) {
+  const updated = await changeStatusInTransaction(user, orderId, newStatus);
+
+  // After the commit (never inside the transaction): a READY order gets a dispatch job.
+  // The status change is already saved, so a queue failure is logged, not returned as an error.
+  if (updated.status === "READY") {
+    try {
+      await enqueueDispatch(updated.id);
+    } catch (err) {
+      console.error(`Could not queue dispatch for order ${updated.id}: ${err.message}`);
+    }
+  }
+  return updated;
+}
+
+function changeStatusInTransaction(user, orderId, newStatus) {
   return orderModel.runInTransaction(async (tx) => {
     const order = await orderModel.findOrderByIdForUpdate(orderId, tx);
     if (!order) throw ApiError.notFound("Order not found");

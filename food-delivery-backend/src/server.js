@@ -4,6 +4,8 @@ import { env } from "./config/env.js";
 import { connectDatabase, disconnectDatabase } from "./config/db.js";
 import { connectRedis, disconnectRedis } from "./config/redis.js";
 import { startRiderCleanupJob, stopRiderCleanupJob } from "./jobs/rider-cleanup.job.js";
+import { startDispatchWorker, stopDispatchWorker } from "./jobs/dispatch.worker.js";
+import { closeDispatchQueue } from "./queues/dispatch.queue.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -30,6 +32,7 @@ async function start() {
   // 3. Background jobs. Started even if Redis is not up yet: each run logs its error and the
   //    next run tries again.
   startRiderCleanupJob();
+  startDispatchWorker(); // BullMQ, own Redis connections; reconnects by itself
 
   // 4. HTTP server.
   server.on("error", (err) => {
@@ -69,6 +72,8 @@ async function shutdown(signal) {
       console.log("HTTP server closed");
     }
     await stopRiderCleanupJob(); // before Redis closes, so a run in progress can finish
+    await stopDispatchWorker(); // waits for dispatch jobs in progress
+    await closeDispatchQueue();
     await Promise.allSettled([disconnectDatabase(), disconnectRedis()]);
     console.log("Database and Redis connections closed");
     process.exit(0);
