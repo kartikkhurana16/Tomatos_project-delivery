@@ -21,6 +21,10 @@ export const envSchema = z.object({
     .min(32, "PAYMENT_WEBHOOK_SECRET must be at least 32 characters long")
     .optional(),
   CORS_ORIGIN: z.string().min(1).default("http://localhost:5173"),
+  // Optional: Google Gemini (AI support). Unset -> AI features answer 503; the server still starts.
+  // An empty value ("GEMINI_API_KEY=") counts as unset.
+  GEMINI_API_KEY: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(1).optional()),
+  GEMINI_MODEL: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(1).optional()),
   // Eval test hook (POST /api/eval/actors). On only when exactly "true"; anything else is off.
   EVAL_HOOKS_ENABLED: z
     .string()
