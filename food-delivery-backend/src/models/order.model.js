@@ -202,3 +202,27 @@ export async function findSupportRowById(id) {
 export function findActiveSupportRows(limit) {
   return supportRows(Prisma.sql`o."status" NOT IN ('DELIVERED', 'CANCELLED')`, limit);
 }
+
+/** For support: the customer's 2 newest unfinished orders, with the restaurant name only. */
+export function findLatestActiveOrdersForCustomer(customerId) {
+  return prisma.order.findMany({
+    where: { customerId, status: { notIn: ["DELIVERED", "CANCELLED"] } },
+    orderBy: { createdAt: "desc" },
+    take: 2, 
+    select: { id: true, restaurant: { select: { name: true } } },
+  });
+}
+
+/** For support: the customer's newest order of any status, or null. */
+export function findLatestOrderForCustomer(customerId) {
+  return prisma.order.findFirst({
+    where: { customerId },
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+}
+
+/** For support: who owns an order (id + customerId only), or null. */
+export function findOrderOwner(id) {
+  return prisma.order.findUnique({ where: { id }, select: { id: true, customerId: true } });
+}

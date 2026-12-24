@@ -29,6 +29,8 @@ export async function askGemini({
   temperature,
   previousInteractionId,
   systemInstruction = SUPPORT_SYSTEM_PROMPT,
+  timeoutMs = 60_000,
+
 }) {
   const ai = getClient();
   try {
@@ -44,11 +46,11 @@ export async function askGemini({
         },
         ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
       },
+        { timeout: timeoutMs, maxRetries: 0 },
     );
   } catch (err) {
     const timeout = /timeout|abort|interrupted/i.test(`${err.name} ${err.constructor?.name}`);
-    console.error(`Gemini request failed (status ${err.status ?? "?"}${timeout ? ", timeout" : ""}): ${err.name}`);
-    const apiError = ApiError.serviceUnavailable("AI support is temporarily unavailable");
+    console.error(`Gemini request failed (status ${err.status ?? "?"}${timeout ? ", timeout" : ""}): ${String(err.message).slice(0, 300)}`);    const apiError = ApiError.serviceUnavailable("AI support is temporarily unavailable");
     apiError.gemini = { status: err.status ?? null, timeout };
     throw apiError;
   }
@@ -131,9 +133,18 @@ const STATUS_CLAIMS = [
   { pattern: /\bcancell?ed\b/i, holds: (f) => f.status === "CANCELLED" },
   { pattern: /\brefund(ed)?\b/i, holds: (f) => f.payment_status === "REFUNDED" },
 ];
-const contradictsFacts = (text, facts) =>
-  STATUS_CLAIMS.some((claim) => claim.pattern.test(text) && !claim.holds(facts));
+const NOT_A_CLAIM =
+  /\b(not|never|no|hasn.t|haven.t|isn.t|wasn.t|yet|will be|to be|being|once|when|until|before|cannot|can.t)\b/i;
 
+
+const contradictsFacts = (text, facts) =>
+  text
+    .split(/[.!?\n]+/)
+    .some(
+      (sentence) =>
+        !NOT_A_CLAIM.test(sentence) &&
+        STATUS_CLAIMS.some((claim) => claim.pattern.test(sentence) && !claim.holds(facts)),
+    );
 
 export async function answerQuestion(question, orderId) {
   const deadline = Date.now() + TOTAL_TIME_LIMIT_MS;
