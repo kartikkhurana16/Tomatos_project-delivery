@@ -100,7 +100,7 @@ src/
     auth.middleware.js     authenticate, requireRole(...roles), requireSelf(param) (param = own id, else 403)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
     error.middleware.js    notFoundHandler, errorHandler
-    webhook.middleware.js  verifyPaymentSignature (HMAC-SHA256 of req.rawBody)
+    webhook.middleware.js  verifyPaymentSignature (HMAC-SHA256 of "<t>." + req.rawBody, 5-minute window)
   validators/
     auth.validator.js    signup/login/refresh/forgot/reset schemas, email/password/name rules
     user.validator.js    profile update and list-query schemas
@@ -282,8 +282,11 @@ Rules:
 
 ### Payments (`/api/payments`)
 
-- POST `/webhook` — no login; header `X-Payment-Signature` = hex HMAC-SHA256 of the raw body
-  with `PAYMENT_WEBHOOK_SECRET` (missing/wrong -> 401; secret unset -> 503). Body
+- POST `/webhook` — no login; header `X-Payment-Signature: t=<unix seconds>,v1=<hex
+  HMAC-SHA256 of "<t>.<raw body>">` with `PAYMENT_WEBHOOK_SECRET` (secret unset -> 503).
+  Missing/malformed header, missing or non-numeric t, or wrong signature -> 401. Then the time:
+  t more than `WEBHOOK_TOLERANCE_MS` (5 min, webhook.middleware.js) before or after the server
+  time -> 401, nothing changes. t is inside the signed text, so it cannot be edited. Body
   `{id, type: "payment.succeeded", orderId, amount}`. One transaction with the order row locked:
   same event id again -> 200 `duplicate: true`, nothing changes; event id used for another
   order -> 409; amount ≠ order total -> 409; paymentStatus not PENDING -> 409; order CANCELLED

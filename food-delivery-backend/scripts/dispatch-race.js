@@ -181,8 +181,9 @@ async function setup() {
       orderId: order.id,
       amount: order.total,
     });
-    const signature = crypto.createHmac("sha256", PAYMENT_WEBHOOK_SECRET).update(event).digest("hex");
-    await call("POST", "/payments/webhook", { body: event, headers: { "x-payment-signature": signature } });
+    const t = Math.floor(Date.now() / 1000);
+    const v1 = crypto.createHmac("sha256", PAYMENT_WEBHOOK_SECRET).update(`${t}.${event}`).digest("hex");
+    await call("POST", "/payments/webhook", { body: event, headers: { "x-payment-signature": `t=${t},v1=${v1}` } });
     await call("POST", `/orders/${order.id}/status`, { token: restaurant.token, body: { status: "ACCEPTED" } });
     return { id: order.id, restaurantToken: restaurant.token };
   });
