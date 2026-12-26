@@ -6,7 +6,7 @@ import { connectRedis, disconnectRedis } from "./config/redis.js";
 import { startRiderCleanupJob, stopRiderCleanupJob } from "./jobs/rider-cleanup.job.js";
 import { startDispatchWorker, stopDispatchWorker } from "./jobs/dispatch.worker.js";
 import { closeDispatchQueue } from "./queues/dispatch.queue.js";
-import { closeTrackingStreams } from "./controllers/order.controller.js";
+import { closeAllTracking } from "./services/tracking.service.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -65,7 +65,7 @@ async function shutdown(signal) {
 
   try {
     if (server.listening) {
-      closeTrackingStreams(); // open SSE streams would keep the server from closing
+      closeAllTracking(); // refuse new streams (503), end open ones: they would keep the server open
       const closed = new Promise((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),
       );

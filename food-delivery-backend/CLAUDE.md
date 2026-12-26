@@ -39,7 +39,8 @@ src/
     env.js               validated environment config (dotenv + Zod)
     db.js                the one shared Prisma client
     redis.js             Redis connections: getRedisClient(name, url), one client per distinct URL;
-                         getRedisSubscriber(name, url), a pub/sub connection of its own (never shared);
+                         getRedisSubscriber(name, url), a pub/sub connection of its own (never shared,
+                         no automatic resubscribe: its owner resubscribes on "ready");
                          connectRedis / disconnectRedis handle all of them
     queue.js             BullMQ's own Redis connections (producer: fast-fail; worker: maxRetriesPerRequest null)
   queues/
@@ -51,7 +52,7 @@ src/
     restaurant.controller.js  RESTAURANT handlers: signup, login, refresh, logout, forgot/reset password
     rider.controller.js  RIDER handlers: the same auth set
     order.controller.js  /api/orders handlers: createOrder, getOrder, updateOrderStatus,
-                         trackOrder (SSE stream), closeTrackingStreams (shutdown)
+                         trackOrder (SSE stream writing, slow-client handling)
     payment.controller.js /api/payments handler: paymentWebhook
     eval.controller.js   /api/eval handler: createActors (eval hook)
   models/
@@ -88,7 +89,8 @@ src/
                          listOrderDelays() (admin); 1 SQL query + 1 Redis pipeline for any count
     order-delay.rules.js ALL delay rules + limits (getDelayReason, first match wins), pure
     tracking.service.js  live tracking: access check, status event, publishOrderStatus / publishRiderPing
-                         (never throw, not awaited), openOrderTracking (one tracker per stream)
+                         (never throw, not awaited), openOrderTracking (one tracker per stream),
+                         closeAllTracking (shutdown), trackingStats (counts, no route)
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s) for all three
@@ -150,7 +152,7 @@ Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/user
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
 keep retrying in background) -> start rider cleanup job -> start dispatch worker -> listen.
-SIGINT/SIGTERM end open tracking streams, close HTTP, stop the cleanup job, close the dispatch worker (waits for running
+SIGINT/SIGTERM refuse new tracking streams (503) and end open ones (`closeAllTracking`), close HTTP, stop the cleanup job, close the dispatch worker (waits for running
 jobs) and queue, then close Prisma and Redis.
 
 Dispatch jobs (queue `dispatch`, all safe to run twice; every add happens after a commit):
@@ -290,7 +292,7 @@ Rules:
 - CUSTOMER (own order) or ADMIN. Login with the normal `Authorization` header only (no token
   in the URL). Before the stream starts, errors are the normal JSON: 401, 403 (restaurant or
   rider role), 404 (missing order, or another customer's: same as GET `/:id`), 400 bad id,
-  503 Redis down.
+  503 Redis down or server shutting down.
 - Order of work: access check (1 query) -> subscribe to the order's channel -> headers
   `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`,
   `Connection: keep-alive`, `X-Accel-Buffering: no`, flushed at once -> `retry: 3000` ->
@@ -330,7 +332,29 @@ Rules:
 - Each stream listens to its order's channel and, once a rider is assigned, that rider's
   channel; one subscription per channel per server, dropped when its last listener leaves.
   After a subscriber reconnect, rider channels get the rider's last known position as well.
-- Not built yet: rider offline event.
+- `event: rider_offline`, `data: {order_id, rider_id, last_seen_at}` (ISO, or null when Redis
+  no longer has it), while READY / PICKED_UP with a rider. Each stream has one timer, restarted
+  by every ping, firing `RIDER_ONLINE_WINDOW_MS` (60 s, location.store.js) after the ping; it
+  then checks Redis (a ping may have been missed): online -> that location, else rider_offline
+  ONCE. Rider already offline on connect or on an accept while connected -> rider_offline right
+  after the status event. A new ping -> a normal location event, and the rider can be reported
+  offline again later. While offline, status events carry `eta_minutes: null` (the publisher
+  also gives null ETA for an offline rider: no old ETA shown as current).
+- Slow client (controller): `res.write()` returning false marks the stream congested until
+  `drain`. Meanwhile only the newest location event is held (older ones dropped) and
+  keep-alives are skipped; status and rider_offline events are always written and discard a
+  held location (it is older). A response `error` ends that stream only.
+- Cleanup: customer disconnect or a final status stops the tracker: its channel listeners,
+  offline timer and keep-alive interval; unused channels are unsubscribed. Any error inside
+  one tracker is logged and ends that stream only.
+- Subscriber reconnect: automatic resubscribe is off; on `ready` the service subscribes again
+  (one SUBSCRIBE) to exactly the channels with listeners (a channel whose unsubscribe failed
+  while down is dropped), then sends each watched order its current status and each watched
+  rider's latest ping if online (offline is left to the stream timers).
+- Shutdown: `closeAllTracking()` refuses new streams (503) and ends every open one before the
+  HTTP server closes.
+- `PUBSUB NUMSUB` from another connection is not reliable on Upstash; check subscriptions
+  in-process (`trackingStats()`, the subscriber's channel set).
 
 ### Payments (`/api/payments`)
 

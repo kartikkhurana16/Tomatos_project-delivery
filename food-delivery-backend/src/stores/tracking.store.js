@@ -28,6 +28,14 @@ export function subscribeTo(kind, id) {
   return withRedis(SERVICE, () => subscriber.subscribe(channelFor(kind, id)));
 }
 
+/**
+ * Subscribe again, in ONE command, to these channels ([{ kind, id }]) after a reconnect (the
+ * connection does not do it by itself). Throws on a Redis error.
+ */
+export async function resubscribe(channels) {
+  if (channels.length > 0) await subscriber.subscribe(...channels.map(({ kind, id }) => channelFor(kind, id)));
+}
+
 /** Unsubscribe the shared connection from a channel. Throws on a Redis error. */
 export async function unsubscribeFrom(kind, id) {
   await subscriber.unsubscribe(channelFor(kind, id));

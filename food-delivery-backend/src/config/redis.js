@@ -21,7 +21,7 @@ import { Redis } from "ioredis";
 const clientsByUrl = new Map(); // url -> { client, names: Set<string> }
 const subscribersByName = new Map(); // name -> { client, names: Set<string> }
 
-function createClient(url, label) {
+function createClient(url, label, extraOptions = {}) {
   const useTls = url.startsWith("rediss://");
   if (!useTls) {
     console.warn(`Warning: Redis URL for "${label}" does not use TLS (rediss://)`);
@@ -35,6 +35,7 @@ function createClient(url, label) {
     connectTimeout: 5_000,
     commandTimeout: 2_000,
     retryStrategy: (attempt) => Math.min(attempt * 500, 5_000),
+    ...extraOptions,
   });
 
   // Log state changes only (not every retry). Never log the URL: it contains the password.
@@ -67,12 +68,13 @@ export function getRedisClient(name, url) {
 /**
  * A pub/sub subscriber connection: its own connection, separate from the data-module clients
  * (and from BullMQ's). One per name per server; the same name returns the same connection.
- * ioredis subscribes again to its channels by itself after a reconnect (autoResubscribe).
+ * Automatic resubscribe is off: after a reconnect the connection is subscribed to nothing, and
+ * its owner subscribes again to exactly the channels it still needs (on "ready").
  */
 export function getRedisSubscriber(name, url) {
   let entry = subscribersByName.get(name);
   if (!entry) {
-    entry = { client: createClient(url, name), names: new Set([name]) };
+    entry = { client: createClient(url, name, { autoResubscribe: false }), names: new Set([name]) };
     subscribersByName.set(name, entry);
   }
   return entry.client;
