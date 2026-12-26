@@ -24,6 +24,16 @@ router.get(
   orderController.getOrder,
 );
 
+// Live tracking (Server-Sent Events): the order's customer or an admin. Login by the
+// Authorization header only (never a token in the URL). Errors are JSON, before the stream.
+router.get(
+  "/:id/track",
+  authenticate,
+  requireRole("CUSTOMER", "ADMIN"),
+  validate({ params: orderSchemas.orderIdParamsSchema }),
+  orderController.trackOrder,
+);
+
 // Who may make which change is decided in services/order-status.rules.js (403 / 409).
 router.post(
   "/:id/status",

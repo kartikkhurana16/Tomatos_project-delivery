@@ -39,6 +39,7 @@ src/
     env.js               validated environment config (dotenv + Zod)
     db.js                the one shared Prisma client
     redis.js             Redis connections: getRedisClient(name, url), one client per distinct URL;
+                         getRedisSubscriber(name, url), a pub/sub connection of its own (never shared);
                          connectRedis / disconnectRedis handle all of them
     queue.js             BullMQ's own Redis connections (producer: fast-fail; worker: maxRetriesPerRequest null)
   queues/
@@ -49,7 +50,8 @@ src/
     admin.controller.js  ADMIN handlers: the same set + listCustomers
     restaurant.controller.js  RESTAURANT handlers: signup, login, refresh, logout, forgot/reset password
     rider.controller.js  RIDER handlers: the same auth set
-    order.controller.js  /api/orders handlers: createOrder, getOrder, updateOrderStatus
+    order.controller.js  /api/orders handlers: createOrder, getOrder, updateOrderStatus,
+                         trackOrder (SSE stream), closeTrackingStreams (shutdown)
     payment.controller.js /api/payments handler: paymentWebhook
     eval.controller.js   /api/eval handler: createActors (eval hook)
   models/
@@ -85,6 +87,8 @@ src/
     support.service.js   read-only order facts: getOrderSupportFacts(orderId) (support chatbot),
                          listOrderDelays() (admin); 1 SQL query + 1 Redis pipeline for any count
     order-delay.rules.js ALL delay rules + limits (getDelayReason, first match wins), pure
+    tracking.service.js  live tracking: access check, status event, publishOrderStatus (after commit,
+                         never throws), watchOrder (this server's listeners per order)
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s) for all three
@@ -96,6 +100,7 @@ src/
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
     location.store.js    the ONLY code touching riders:* keys (saveRiderLocation, isRiderOnline,
                          removeStaleRiders Lua script, findNearestRiders, RIDER_ONLINE_WINDOW_MS)
+    tracking.store.js    the ONLY code using tracking:* pub/sub channels (publish, subscribe, unsubscribe)
   middlewares/
     auth.middleware.js     authenticate, requireRole(...roles), requireSelf(param) (param = own id, else 403)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
@@ -145,7 +150,7 @@ Order in `app.js`: CORS -> `express.json` (captures `req.rawBody`) -> `/api/user
 
 Startup (`server.js`): connect PostgreSQL (exit on failure) -> connect Redis (on failure warn,
 keep retrying in background) -> start rider cleanup job -> start dispatch worker -> listen.
-SIGINT/SIGTERM close HTTP, stop the cleanup job, close the dispatch worker (waits for running
+SIGINT/SIGTERM end open tracking streams, close HTTP, stop the cleanup job, close the dispatch worker (waits for running
 jobs) and queue, then close Prisma and Redis.
 
 Dispatch jobs (queue `dispatch`, all safe to run twice; every add happens after a commit):
@@ -280,6 +285,37 @@ Rules:
   a PENDING order is cancelled with no refund. 200 with the order object (cancellation included).
 - Payment: a new order is PLACED + PENDING and waits there until payment succeeds.
 
+### Live tracking (`GET /api/orders/:id/track`, Server-Sent Events)
+
+- CUSTOMER (own order) or ADMIN. Login with the normal `Authorization` header only (no token
+  in the URL). Before the stream starts, errors are the normal JSON: 401, 403 (restaurant or
+  rider role), 404 (missing order, or another customer's: same as GET `/:id`), 400 bad id,
+  503 Redis down.
+- Order of work: access check (1 query) -> subscribe to the order's channel -> headers
+  `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`,
+  `Connection: keep-alive`, `X-Accel-Buffering: no`, flushed at once -> `retry: 3000` ->
+  the current status (read AFTER subscribing, so no change is missed) -> one event per change.
+  A comment line `: keep-alive` every 15 s.
+- `event: status`, `data: {order_id, status, rider: {id, name, vehicle_number} | null,
+  eta_minutes, updated_at}`. eta_minutes from `calculateEtaMinutes` with the rider's Redis
+  position; null with no rider (or no position, or a status without an ETA). ETA lookup failure
+  -> null (logged), not an error.
+- Sent on every status change (order.service.js `updateOrderStatus`, cancellation included)
+  and when a rider accepts (offer.service.js, not on a repeated accept). A stream only sends an
+  event that is further along than its last one (status order; READY with a rider counts after
+  READY without), so duplicates and late arrivals are dropped.
+- DELIVERED / CANCELLED: that event, then the server closes the stream. Already finished on
+  connect: the one event, then close (no subscription).
+- Redis pub/sub, channel `tracking:order:<orderId>`, message = the event JSON. Published with
+  the shared REDIS_URL client only after the commit, not awaited; a failure is logged and the
+  request still succeeds. Received on ONE subscriber connection per server ("tracking
+  subscriber", own connection, separate from the normal client and BullMQ). The server
+  subscribes to an order when its first stream opens and unsubscribes when its last one
+  closes; a customer disconnect removes its listener. After the subscriber reconnects, each
+  watched order is read once and its current status sent (events published meanwhile are lost).
+- No database connection is held while a stream is open (single queries only).
+- Not built yet: location events, rider offline handling.
+
 ### Payments (`/api/payments`)
 
 - POST `/webhook` — no login; header `X-Payment-Signature: t=<unix seconds>,v1=<hex
@@ -350,7 +386,7 @@ Rules:
   `ZADD riders:lastseen <server Date.now() ms> <riderId>`. Latest value only, no history.
   Every EXEC result is checked; aborted EXEC, a missing result or an error -> 503 (never 200).
   Redis does not roll back a MULTI, so a failed pair may leave one write applied.
-- 200 `{ok: true}`. Not built yet: dispatch, offers, SSE/WebSocket.
+- 200 `{ok: true}`. Location events on the tracking stream are not built yet.
 
 ### Rider offers (`/api/riders/:id/offers...`)
 
@@ -444,6 +480,7 @@ optional connection URL:
 |--------|-----------------|-----------|-------------------------------------|
 | auth   | `auth.store.js` | `auth:`   | `AUTH_REDIS_URL`, else `REDIS_URL`  |
 | location | `location.store.js` | `riders:` | `REDIS_URL`                   |
+| tracking | `tracking.store.js` | `tracking:` (pub/sub channels) | `REDIS_URL` to publish; its own subscriber connection to receive |
 
 - Only a module's store reads or writes its namespace. Services call store functions, never
   the Redis client directly.

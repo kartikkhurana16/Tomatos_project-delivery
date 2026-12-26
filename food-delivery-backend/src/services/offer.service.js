@@ -3,6 +3,7 @@ import * as orderModel from "../models/order.model.js";
 import * as deliveryBoyModel from "../models/delivery-boy.model.js";
 import * as offerModel from "../models/delivery-offer.model.js";
 import { enqueueDispatch } from "../queues/dispatch.queue.js";
+import { publishOrderStatus } from "./tracking.service.js";
 
 /*
  * A rider's answers to delivery offers: list, accept, reject.
@@ -36,7 +37,7 @@ async function findOwnOffer(riderId, offerId) {
 export async function acceptOffer(riderId, offerId) {
   const { orderId } = await findOwnOffer(riderId, offerId);
 
-  return orderModel.runInTransaction(async (tx) => {
+  const { order, assigned } = await orderModel.runInTransaction(async (tx) => {
     const order = await orderModel.findOrderByIdForUpdate(orderId, tx); // lock 1: order
     if (!order) throw ApiError.notFound("Order not found");
     await deliveryBoyModel.lockDeliveryBoyById(riderId, tx); // lock 2: rider
@@ -44,7 +45,7 @@ export async function acceptOffer(riderId, offerId) {
     const offer = await offerModel.findOfferById(offerId, tx);
 
     if (offer.status === "ACCEPTED") {
-      if (order.riderId === riderId) return { order }; // repeat of a successful accept
+      if (order.riderId === riderId) return { order, assigned: false }; // repeat of a successful accept
       throw ApiError.conflict("This offer is no longer valid");
     }
     if (offer.status === "EXPIRED" || (offer.status === "PENDING" && !offer.isLive)) throw offerExpired();
@@ -63,8 +64,13 @@ export async function acceptOffer(riderId, offerId) {
     if (!accepted) throw offerExpired();
     const updated = await orderModel.assignRiderIfUnassigned(orderId, riderId, tx);
     if (!updated) throw ApiError.conflict("This order is no longer available");
-    return { order: updated };
+    return { order: updated, assigned: true };
   });
+
+  // After the commit, only when a rider was really assigned (not on a repeat): tell live
+  // tracking streams. Not awaited and never throws.
+  if (assigned) publishOrderStatus(order);
+  return { order };
 }
 
 /**

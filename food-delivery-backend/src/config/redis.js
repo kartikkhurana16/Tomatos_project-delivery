@@ -13,9 +13,13 @@ import { Redis } from "ioredis";
  * - enableOfflineQueue false + maxRetriesPerRequest 1 + commandTimeout: when Redis is
  *   down, commands fail within milliseconds instead of waiting in a queue.
  * - retryStrategy: keep reconnecting forever, backing off up to 5 seconds.
+ *
+ * Pub/sub subscribers (getRedisSubscriber) never share: a subscribed connection can run no
+ * other commands, so each one is its own connection, created once per server and reused.
  */
 
 const clientsByUrl = new Map(); // url -> { client, names: Set<string> }
+const subscribersByName = new Map(); // name -> { client, names: Set<string> }
 
 function createClient(url, label) {
   const useTls = url.startsWith("rediss://");
@@ -60,12 +64,27 @@ export function getRedisClient(name, url) {
   return entry.client;
 }
 
+/**
+ * A pub/sub subscriber connection: its own connection, separate from the data-module clients
+ * (and from BullMQ's). One per name per server; the same name returns the same connection.
+ * ioredis subscribes again to its channels by itself after a reconnect (autoResubscribe).
+ */
+export function getRedisSubscriber(name, url) {
+  let entry = subscribersByName.get(name);
+  if (!entry) {
+    entry = { client: createClient(url, name), names: new Set([name]) };
+    subscribersByName.set(name, entry);
+  }
+  return entry.client;
+}
+
 const label = (entry) => [...entry.names].join(", ");
+const allEntries = () => [...clientsByUrl.values(), ...subscribersByName.values()];
 
 /** Connect every client created so far. Throws if any of them fails. */
 export async function connectRedis() {
   const results = await Promise.allSettled(
-    [...clientsByUrl.values()].map(async (entry) => {
+    allEntries().map(async (entry) => {
       try {
         await entry.client.connect();
       } catch (err) {
@@ -79,7 +98,7 @@ export async function connectRedis() {
 
 export async function disconnectRedis() {
   await Promise.allSettled(
-    [...clientsByUrl.values()].map(({ client }) =>
+    allEntries().map(({ client }) =>
       client.status === "ready" ? client.quit() : client.disconnect(),
     ),
   );

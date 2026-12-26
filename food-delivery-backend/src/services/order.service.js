@@ -6,6 +6,7 @@ import * as offerModel from "../models/delivery-offer.model.js";
 import { assertTransitionAllowed, STATUS_TIMESTAMPS } from "./order-status.rules.js";
 import { createMockRefund } from "./payment.service.js";
 import { enqueueDispatch } from "../queues/dispatch.queue.js";
+import { publishOrderStatus } from "./tracking.service.js";
 
 // Postgres INTEGER limit is ~₹2.1 crore; orders are capped well below it.
 const MAX_ORDER_TOTAL = 100000000; // paise = ₹10,00,000
@@ -140,6 +141,10 @@ export async function listRestaurantOrders(restaurantId, { status, page, limit }
  */
 export async function updateOrderStatus(user, orderId, newStatus) {
   const updated = await changeStatusInTransaction(user, orderId, newStatus);
+
+  // After the commit: tell live tracking streams. Not awaited and never throws, so a Redis
+  // failure is logged and the status change still succeeds.
+  publishOrderStatus(updated);
 
   // After the commit (never inside the transaction): a READY order gets a dispatch job.
   // The status change is already saved, so a queue failure is logged, not returned as an error.
