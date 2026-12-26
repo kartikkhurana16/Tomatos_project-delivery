@@ -248,14 +248,14 @@ Rules:
   table yet, so unit prices come from the client; the server always computes
   `lineTotal = quantity × unitPrice` and `total` (cap 100,000,000 paise) and never reads a
   client total. Pickup address/lat/lng are copied from the restaurant row. Unknown restaurant
-  -> 404, inactive -> 409. New order -> 201 `{order}`.
+  -> 404, inactive -> 409. New order -> 201 with the order object itself (no `order` wrapper).
 - Idempotency: `requestHash` = SHA-256 of the validated body in a fixed key order (JSON key
   order does not matter). The existing (customerId, key) order is looked up first: same hash
-  -> 200 `{order}` (the original) + header `Idempotent-Replayed: true`; different hash -> 409.
+  -> 200 with the original order object + header `Idempotent-Replayed: true`; different hash -> 409.
   Simultaneous requests: the unique index rejects the loser's insert (P2002); it re-reads the
   winner and answers the same way. Keys are per customer.
 - GET `/:id` — the order's customer, its restaurant, its assigned rider, or any admin.
-  Anyone else gets 404 (same as a missing order, so ids cannot be probed). 200 `{order}`.
+  Anyone else gets 404 (same as a missing order, so ids cannot be probed). 200 with the order object.
 - POST `/:id/status` — any logged-in role. Body `{status}`. Rules live only in
   `services/order-status.rules.js`:
 
@@ -277,7 +277,7 @@ Rules:
   Cancelling also sets the order's PENDING delivery offer to CANCELLED in the same transaction
   (after the order lock), so it can no longer be accepted (409) and leaves the rider's list.
   Cancelling a PAID order also inserts one mock full refund and sets paymentStatus REFUNDED;
-  a PENDING order is cancelled with no refund. 200 `{order}`.
+  a PENDING order is cancelled with no refund. 200 with the order object (cancellation included).
 - Payment: a new order is PLACED + PENDING and waits there until payment succeeds.
 
 ### Payments (`/api/payments`)
@@ -361,7 +361,8 @@ use database time. Locks always order row, then rider row (same as dispatch: no 
   offer. Already ACCEPTED by this rider (order.riderId = rider) -> 200 again (repeat).
   EXPIRED, or PENDING past expiresAt -> 409 `OFFER_EXPIRED`; REJECTED/CANCELLED -> 409;
   order not READY or has a rider -> 409; rider activeOrders >= capacity -> 409. Otherwise offer
-  ACCEPTED (+ respondedAt) and order.riderId set together; status stays READY. 200 `{order}`.
+  ACCEPTED (+ respondedAt) and order.riderId set together; status stays READY. 200 with the order object
+  (a repeated accept too), no `order` wrapper.
 - POST `/:id/offers/:offerId/reject` -> lock order; PENDING -> REJECTED (+ respondedAt);
   already REJECTED -> 200 again; EXPIRED -> 409 `OFFER_EXPIRED`; ACCEPTED/CANCELLED -> 409.
   After commit, a new dispatch job from 5 km (jobId `dispatch-<orderId>`); dispatch skips this

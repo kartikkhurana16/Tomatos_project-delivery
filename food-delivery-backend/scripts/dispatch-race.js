@@ -173,7 +173,7 @@ async function setup() {
       },
     });
     if (created.status !== 201) return null;
-    const order = created.body.order;
+    const order = created.body;
     run.orderIds.push(order.id);
     const event = JSON.stringify({
       id: `evt_race_${crypto.randomUUID()}`,

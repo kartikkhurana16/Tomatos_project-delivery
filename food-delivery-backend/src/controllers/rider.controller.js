@@ -53,10 +53,10 @@ export async function listOffers(req, res) {
   new ApiResponse(200, await offerService.listOffers(req.user.id)).send(res);
 }
 
-/** POST /:id/offers/:offerId/accept — own id only. 200 { order }. */
+/** POST /:id/offers/:offerId/accept — own id only. 200 with the order object itself (no wrapper). */
 export async function acceptOffer(req, res) {
-  const result = await offerService.acceptOffer(req.user.id, req.validated.params.offerId);
-  new ApiResponse(200, result).send(res);
+  const { order } = await offerService.acceptOffer(req.user.id, req.validated.params.offerId);
+  new ApiResponse(200, order).send(res);
 }
 
 /** POST /:id/offers/:offerId/reject — own id only. 200 { offer_id, order_id, status }. */
