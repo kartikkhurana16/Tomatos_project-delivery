@@ -43,49 +43,36 @@ export function closeTrackingStreams() {
 
 /**
  * GET /:id/track — the order's customer or an admin. 401/403/404 (and 503 if Redis is down)
- * are normal JSON errors, sent before the stream starts. Then:
- * subscribe -> headers + "retry" -> the current status -> one event per change.
+ * are normal JSON errors, sent before the stream starts. Then: headers + "retry" -> the
+ * current status -> status events (and location events while READY / PICKED_UP with a rider).
  * DELIVERED / CANCELLED: that event, then the stream closes (also when already finished).
+ * What to send when is decided in tracking.service.js; this handler only writes the stream.
  */
 export async function trackOrder(req, res) {
   const order = await trackingService.getTrackableOrder(req.user, req.validated.params.id);
-  const finishedAlready = trackingService.isFinalStatus(order.status);
 
   let started = false;
-  let closed = false;
-  let lastSent = null;
-  let stopWatching = null;
+  let ended = false;
   let heartbeat = null;
-  const early = []; // events that arrive between subscribing and the headers being sent
+  let tracker = null;
 
-  const close = () => {
-    if (closed) return;
-    closed = true;
+  const end = () => {
+    if (ended) return;
+    ended = true;
     clearInterval(heartbeat);
-    stopWatching?.();
-    openStreams.delete(close);
+    tracker?.stop();
+    openStreams.delete(end);
     if (started && !res.writableEnded) res.end();
   };
-  res.on("close", close); // the customer went away (or the stream ended)
+  res.on("close", end); // the customer went away (or the stream ended)
 
-  const send = (event) => {
-    if (closed) return;
-    if (!started) {
-      early.push(event);
-      return;
-    }
-    if (!trackingService.isNewer(event, lastSent)) return;
-    lastSent = event;
-    res.write(`event: status\ndata: ${JSON.stringify(event)}\n\n`);
-    if (trackingService.isFinalStatus(event.status)) close();
+  const write = (name) => (event) => {
+    if (!ended) res.write(`event: ${name}\ndata: ${JSON.stringify(event)}\n\n`);
   };
 
-  // 1. Subscribe BEFORE reading the current status, so a change in between is not missed.
-  //    A finished order never changes again: no subscription.
-  if (!finishedAlready) {
-    stopWatching = await trackingService.watchOrder(order.id, send); // Redis down -> 503 JSON
-    if (closed) return stopWatching(); // the customer left while we were subscribing
-  }
+  // 1. Subscribe before the stream starts: Redis down -> 503 JSON.
+  tracker = await trackingService.openOrderTracking(order, { status: write("status"), location: write("location"), end });
+  if (ended) return tracker.stop(); // the customer left while we were subscribing
 
   // 2. Start the stream.
   res.writeHead(200, {
@@ -97,20 +84,15 @@ export async function trackOrder(req, res) {
   res.flushHeaders();
   res.write(`retry: ${RETRY_MS}\n\n`);
   started = true;
-  openStreams.add(close);
+  openStreams.add(end);
   heartbeat = setInterval(() => res.write(": keep-alive\n\n"), HEARTBEAT_MS);
-  for (const event of early.splice(0)) send(event);
 
-  // 3. The current status, read after subscribing (a finished order: the row already read).
+  // 3. The current status, then live events.
   try {
-    const current = finishedAlready
-      ? await trackingService.buildStatusEvent(order)
-      : await trackingService.getCurrentStatusEvent(order.id);
-    if (current) send(current);
-    else close();
+    await tracker.start();
   } catch (err) {
     // Headers are already sent: no JSON error now. End the stream; EventSource reconnects.
     console.error(`Tracking stream for order ${order.id} failed: ${err.message}`);
-    close();
+    end();
   }
 }

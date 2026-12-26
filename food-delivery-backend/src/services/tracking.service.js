@@ -6,34 +6,33 @@ import * as trackingStore from "../stores/tracking.store.js";
 import { calculateEtaMinutes } from "../utils/eta.js";
 
 /*
- * Live order tracking (status events). Knows nothing about req/res: the controller turns events
- * into Server-Sent Events.
+ * Live order tracking: status and location events. Knows nothing about req/res: the controller
+ * turns events into Server-Sent Events.
  *
- * - publishOrderStatus(order): called AFTER a commit; builds the event and publishes it on the
- *   order's Redis channel. Never throws (a failure is logged), so it cannot fail a request.
- * - watchOrder(orderId, listener): one listener per open stream. This server subscribes its ONE
- *   shared subscriber connection to an order's channel when the first listener arrives and
- *   unsubscribes when the last one leaves.
+ * - publishOrderStatus(order) / publishRiderPing(riderId, ping): called after the change is
+ *   saved; publish on the order's / rider's Redis channel. Never throw (a failure is logged)
+ *   and are not awaited, so they cannot fail or slow a request.
+ * - openOrderTracking(order, sink): one tracker per open stream. It listens to its order's
+ *   channel and, while a rider is assigned and the order is READY or PICKED_UP, to that rider's
+ *   channel. This server subscribes its ONE shared subscriber connection to a channel when the
+ *   first listener arrives and unsubscribes when the last one leaves.
  * - No database connection is held while a stream is open: every read is a single query.
  */
 
 const FINAL_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
+const LOCATION_STATUSES = new Set(["READY", "PICKED_UP"]); // statuses with location events
 
 /** DELIVERED and CANCELLED: the stream sends this event and closes. */
 export const isFinalStatus = (status) => FINAL_STATUSES.has(status);
 
 /*
- * How far along an event is. Statuses only move forward and a rider is assigned at most once,
- * so a stream sends an event only if it is further along than the last one it sent. That drops
- * duplicates (the snapshot and a publish of the same change) and events that arrive late.
+ * How far along a status event is. Statuses only move forward and a rider is assigned at most
+ * once, so a stream sends a status event only if it is further along than the last one it sent.
+ * That drops duplicates (the snapshot and a publish of the same change) and late arrivals.
  */
 const STATUS_RANK = { PLACED: 0, ACCEPTED: 1, READY: 2, PICKED_UP: 4, DELIVERED: 5, CANCELLED: 6 };
 const progress = (event) => STATUS_RANK[event.status] + (event.status === "READY" && event.rider ? 1 : 0);
-
-/** True if `event` should be sent after `previous` (null = nothing sent yet). */
-export function isNewer(event, previous) {
-  return previous === null || progress(event) > progress(previous);
-}
+const isNewer = (event, previous) => previous === null || progress(event) > progress(previous);
 
 /** Only the order's own customer or an admin (the route allows only these two roles). */
 export async function getTrackableOrder(user, orderId) {
@@ -45,16 +44,24 @@ export async function getTrackableOrder(user, orderId) {
   return order;
 }
 
+/** The order's restaurant and customer points, for calculateEtaMinutes. */
+const routeOf = (order) => ({
+  restaurant: { lat: order.pickupLat, lng: order.pickupLng },
+  customer: { lat: order.deliveryLat, lng: order.deliveryLng },
+});
+
+/** The rider's last ping { lat, lng, time } if they are online, else null. Redis down -> 503. */
+async function lastKnownPing(riderId) {
+  const position = (await getRiderPositions([riderId])).get(riderId);
+  if (!position?.online || !position.location) return null;
+  return { ...position.location, time: position.lastSeenAt };
+}
+
 /** ETA from the rider's latest position. Redis trouble -> null (logged), never an error. */
 async function etaMinutes(order) {
   try {
-    const positions = await getRiderPositions([order.riderId]);
-    return calculateEtaMinutes({
-      status: order.status,
-      rider: positions.get(order.riderId)?.location ?? null,
-      restaurant: { lat: order.pickupLat, lng: order.pickupLng },
-      customer: { lat: order.deliveryLat, lng: order.deliveryLng },
-    });
+    const position = (await getRiderPositions([order.riderId])).get(order.riderId);
+    return calculateEtaMinutes({ status: order.status, rider: position?.location ?? null, ...routeOf(order) });
   } catch (err) {
     console.warn(`Tracking ETA unavailable for order ${order.id}: ${err.message}`);
     return null;
@@ -86,81 +93,192 @@ export async function getCurrentStatusEvent(orderId) {
   return order ? buildStatusEvent(order) : null;
 }
 
-/**
- * Publish the order's status after a commit. Never throws and is not awaited by callers, so
- * neither a Redis failure nor its latency reaches the request.
- */
+// ---- Publishing (after the change is saved; never throws, not awaited) ----------------------
+
 export function publishOrderStatus(order) {
   buildStatusEvent(order)
     .then((event) => trackingStore.publishOrderEvent(order.id, event))
     .catch((err) => console.error(`Could not publish tracking update for order ${order.id}: ${err.message}`));
 }
 
-// ---- Listeners on this server ---------------------------------------------------------------
+/** ping = { lat, lng, time } (time = server clock, ms). No PostgreSQL. */
+export function publishRiderPing(riderId, ping) {
+  trackingStore
+    .publishRiderLocation(riderId, ping)
+    .catch((err) => console.error(`Could not publish location of rider ${riderId}: ${err.message}`));
+}
 
-const watches = new Map(); // orderId -> { listeners: Set<fn>, subscribed: Promise }
+// ---- Channels this server listens to ---------------------------------------------------------
 
-function notify(watch, event) {
+const watches = new Map(); // "<kind>:<id>" -> { kind, id, listeners: Set<fn>, subscribed: Promise }
+
+function notify(watch, payload) {
   for (const listener of [...watch.listeners]) {
     try {
-      listener(event);
+      listener(payload);
     } catch (err) {
       console.error(`Tracking listener failed: ${err.message}`);
     }
   }
 }
 
-trackingStore.onOrderEvent((orderId, event) => {
-  const watch = watches.get(orderId);
-  if (watch) notify(watch, event);
+trackingStore.onTrackingMessage((kind, id, payload) => {
+  const watch = watches.get(`${kind}:${id}`);
+  if (watch) notify(watch, payload);
 });
 
-// Events published while the subscriber was disconnected were missed: read each watched order
-// once (one query per order, not per stream, one after another) and send its current status.
+// Messages published while the subscriber was disconnected were missed: read each watched
+// channel's current state once (one read per order / rider, not per stream, one after another).
 trackingStore.onSubscriberReconnect(async () => {
-  for (const [orderId, watch] of watches) {
+  for (const [key, watch] of watches) {
     try {
-      const event = await getCurrentStatusEvent(orderId);
-      if (event && watches.get(orderId) === watch) notify(watch, event);
+      const payload = watch.kind === "order" ? await getCurrentStatusEvent(watch.id) : await lastKnownPing(watch.id);
+      if (payload && watches.get(key) === watch) notify(watch, payload);
     } catch (err) {
-      console.error(`Could not refresh tracking for order ${orderId}: ${err.message}`);
+      console.error(`Could not refresh tracking for ${key}: ${err.message}`);
     }
   }
 });
 
 /**
- * Start listening to an order. Resolves once this server is subscribed to the order's channel
+ * Listen to a channel (kind "order" or "rider"). Resolves once this server is subscribed
  * (Redis down -> 503), with a stop() function. stop() removes the listener and unsubscribes
- * when it was the last one; calling it twice is safe.
- * Subscribe and unsubscribe go over the same connection in order, so a stop() racing a new
- * watchOrder() for the same order still ends subscribed.
+ * when it was the last one; calling it twice is safe. Subscribe and unsubscribe go over the
+ * same connection in order, so a stop() racing a new watch() of the same channel still ends
+ * subscribed.
  */
-export async function watchOrder(orderId, listener) {
-  let watch = watches.get(orderId);
-  if (!watch) {
-    watch = { listeners: new Set(), subscribed: trackingStore.subscribeToOrder(orderId) };
-    watches.set(orderId, watch);
+async function watch(kind, id, listener) {
+  const key = `${kind}:${id}`;
+  let entry = watches.get(key);
+  if (!entry) {
+    entry = { kind, id, listeners: new Set(), subscribed: trackingStore.subscribeTo(kind, id) };
+    watches.set(key, entry);
   }
-  watch.listeners.add(listener);
+  entry.listeners.add(listener);
 
   let stopped = false;
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    watch.listeners.delete(listener);
-    if (watch.listeners.size === 0 && watches.get(orderId) === watch) {
-      watches.delete(orderId);
-      trackingStore
-        .unsubscribeFromOrder(orderId)
-        .catch((err) => console.warn(`Could not unsubscribe from order ${orderId}: ${err.message}`));
+    entry.listeners.delete(listener);
+    if (entry.listeners.size === 0 && watches.get(key) === entry) {
+      watches.delete(key);
+      trackingStore.unsubscribeFrom(kind, id).catch((err) => console.warn(`Could not unsubscribe from ${key}: ${err.message}`));
     }
   };
 
   try {
-    await watch.subscribed;
+    await entry.subscribed;
   } catch (err) {
     stop();
     throw err;
   }
   return stop;
+}
+
+// ---- One tracker per open stream ---------------------------------------------------------------
+
+/**
+ * Track one order for one stream. `order` is the row from getTrackableOrder: its pickup and
+ * delivery points are kept in memory for every ETA. `sink` = { status(event), location(event),
+ * end() }; end() is called once, after DELIVERED / CANCELLED (or when the order is gone).
+ *
+ * 1. openOrderTracking() subscribes to the order's channel (Redis down -> 503), before the
+ *    controller starts the stream. A finished order never changes: no subscription.
+ * 2. tracker.start() (after the stream headers): sends what arrived meanwhile, then the
+ *    current status (read after subscribing, so no change is missed).
+ * 3. A status event with a rider while READY / PICKED_UP starts listening to that rider's
+ *    channel, then sends the rider's last known location if they are online. This also covers a
+ *    rider accepting while the stream is open.
+ * tracker.stop(): the customer left. Stops listening; does not call sink.end().
+ */
+export async function openOrderTracking(order, sink) {
+  const route = routeOf(order);
+  let started = false;
+  let closed = false;
+  const early = []; // status events that arrive before start()
+  let lastStatus = null; // last status event sent
+  let rider = null; // { id, stop } of the rider channel being listened to
+  let lastPing = null; // last ping sent as a location event ({ lat, lng, time })
+  let stopOrder = null;
+
+  const etaFrom = (status, point) => calculateEtaMinutes({ status, rider: point, ...route });
+
+  function stop() {
+    if (closed) return;
+    closed = true;
+    stopOrder?.();
+    rider?.stop?.();
+  }
+  function finish() {
+    if (closed) return;
+    stop();
+    sink.end();
+  }
+
+  function onPing(riderId, ping) {
+    if (closed || !lastStatus || rider?.id !== riderId) return;
+    if (!LOCATION_STATUSES.has(lastStatus.status) || lastStatus.rider?.id !== riderId) return;
+    if (typeof ping?.lat !== "number" || typeof ping?.lng !== "number" || typeof ping?.time !== "number") return;
+    if (lastPing && ping.time <= lastPing.time) return; // older than what was already sent
+    lastPing = ping;
+    sink.location({
+      order_id: order.id,
+      status: lastStatus.status,
+      rider_id: riderId,
+      lat: ping.lat,
+      lng: ping.lng,
+      eta_minutes: etaFrom(lastStatus.status, ping),
+      updated_at: new Date(ping.time).toISOString(),
+    });
+  }
+
+  async function listenToRider(riderId) {
+    const current = { id: riderId, stop: null };
+    rider = current;
+    try {
+      const stopRider = await watch("rider", riderId, (ping) => onPing(riderId, ping));
+      if (closed || rider !== current) return stopRider();
+      current.stop = stopRider;
+      const last = await lastKnownPing(riderId); // after subscribing, so no ping is missed
+      if (last) onPing(riderId, last);
+    } catch (err) {
+      // Status events keep working; location events for this stream are missing.
+      console.error(`Could not follow rider ${riderId} for order ${order.id}: ${err.message}`);
+    }
+  }
+
+  function onStatus(event) {
+    if (closed) return;
+    if (!started) {
+      early.push(event);
+      return;
+    }
+    if (!isNewer(event, lastStatus)) return;
+    // The status changed: recalculate the ETA at once from the latest ping this stream has.
+    if (lastPing && event.rider && event.rider.id === rider?.id) {
+      event = { ...event, eta_minutes: etaFrom(event.status, lastPing) };
+    }
+    lastStatus = event;
+    sink.status(event);
+    if (isFinalStatus(event.status)) return finish();
+    if (event.rider && LOCATION_STATUSES.has(event.status) && rider?.id !== event.rider.id) {
+      void listenToRider(event.rider.id); // not awaited: ends in a location event, errors logged
+    }
+  }
+
+  const finishedAlready = isFinalStatus(order.status);
+  if (!finishedAlready) stopOrder = await watch("order", order.id, onStatus);
+
+  return {
+    stop,
+    async start() {
+      if (closed) return;
+      started = true;
+      for (const event of early.splice(0)) onStatus(event);
+      const current = finishedAlready ? await buildStatusEvent(order) : await getCurrentStatusEvent(order.id);
+      if (current) onStatus(current);
+      else finish();
+    },
+  };
 }

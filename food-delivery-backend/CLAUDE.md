@@ -87,8 +87,8 @@ src/
     support.service.js   read-only order facts: getOrderSupportFacts(orderId) (support chatbot),
                          listOrderDelays() (admin); 1 SQL query + 1 Redis pipeline for any count
     order-delay.rules.js ALL delay rules + limits (getDelayReason, first match wins), pure
-    tracking.service.js  live tracking: access check, status event, publishOrderStatus (after commit,
-                         never throws), watchOrder (this server's listeners per order)
+    tracking.service.js  live tracking: access check, status event, publishOrderStatus / publishRiderPing
+                         (never throw, not awaited), openOrderTracking (one tracker per stream)
   jobs/
     rider-cleanup.job.js every 10 s removes offline riders; started/stopped by server.js
     dispatch.worker.js   BullMQ worker (same process, concurrency 5, drainDelay 30 s) for all three
@@ -100,7 +100,7 @@ src/
     auth.store.js        the ONLY code touching auth:* keys (sessions, reset tokens)
     location.store.js    the ONLY code touching riders:* keys (saveRiderLocation, isRiderOnline,
                          removeStaleRiders Lua script, findNearestRiders, RIDER_ONLINE_WINDOW_MS)
-    tracking.store.js    the ONLY code using tracking:* pub/sub channels (publish, subscribe, unsubscribe)
+    tracking.store.js    the ONLY code using tracking:* pub/sub channels (order + rider channels)
   middlewares/
     auth.middleware.js     authenticate, requireRole(...roles), requireSelf(param) (param = own id, else 403)
     validate.middleware.js validate({ body, params, query, headers }) -> req.validated
@@ -314,7 +314,23 @@ Rules:
   closes; a customer disconnect removes its listener. After the subscriber reconnects, each
   watched order is read once and its current status sent (events published meanwhile are lost).
 - No database connection is held while a stream is open (single queries only).
-- Not built yet: location events, rider offline handling.
+- `event: location`, `data: {order_id, status, rider_id, lat, lng, eta_minutes, updated_at}`,
+  only while a rider is assigned and the status is READY or PICKED_UP. Sent on every ping of
+  that rider; on connect (after the first status event) and right after an accept while
+  connected, the rider's last known position if they are online (Redis GEOPOS, rounded to
+  ~1 m; live pings are exact). updated_at = the ping's server time. Older pings are dropped.
+- ETA: `calculateEtaMinutes` only. The stream keeps the order's pickup/delivery points from its
+  first read; every location event uses the stream's current status (READY: rider ->
+  restaurant -> customer; PICKED_UP: rider -> customer). A status change recalculates the
+  status event's ETA from the latest ping the stream has. Two orders on one rider: each
+  stream computes its own order's ETA from the same ping.
+- Pings: POST `/api/riders/:id/location` saves to Redis, then publishes `{lat, lng, time}` to
+  `tracking:rider:<riderId>` (not awaited, failure logged; no PostgreSQL; response unchanged).
+  Every ping is 2 Redis commands, even when nobody is watching.
+- Each stream listens to its order's channel and, once a rider is assigned, that rider's
+  channel; one subscription per channel per server, dropped when its last listener leaves.
+  After a subscriber reconnect, rider channels get the rider's last known position as well.
+- Not built yet: rider offline event.
 
 ### Payments (`/api/payments`)
 
@@ -386,7 +402,7 @@ Rules:
   `ZADD riders:lastseen <server Date.now() ms> <riderId>`. Latest value only, no history.
   Every EXEC result is checked; aborted EXEC, a missing result or an error -> 503 (never 200).
   Redis does not roll back a MULTI, so a failed pair may leave one write applied.
-- 200 `{ok: true}`. Location events on the tracking stream are not built yet.
+- 200 `{ok: true}`. After saving, the ping is published for live tracking (below).
 
 ### Rider offers (`/api/riders/:id/offers...`)
 
@@ -480,7 +496,7 @@ optional connection URL:
 |--------|-----------------|-----------|-------------------------------------|
 | auth   | `auth.store.js` | `auth:`   | `AUTH_REDIS_URL`, else `REDIS_URL`  |
 | location | `location.store.js` | `riders:` | `REDIS_URL`                   |
-| tracking | `tracking.store.js` | `tracking:` (pub/sub channels) | `REDIS_URL` to publish; its own subscriber connection to receive |
+| tracking | `tracking.store.js` | `tracking:` (pub/sub: `order:<id>`, `rider:<id>`) | `REDIS_URL` to publish; its own subscriber connection to receive |
 
 - Only a module's store reads or writes its namespace. Services call store functions, never
   the Redis client directly.

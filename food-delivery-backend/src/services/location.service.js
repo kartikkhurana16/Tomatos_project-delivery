@@ -1,12 +1,19 @@
 import * as locationStore from "../stores/location.store.js";
+import { publishRiderPing } from "./tracking.service.js";
 
 /*
- * Rider location pings. Redis only: never reads or writes PostgreSQL.
+ * Rider location pings. Redis only: never reads or writes PostgreSQL (the save and the publish).
  */
 
-/** Store the rider's latest position. The last-seen time is the server's clock, in ms. */
+/**
+ * Store the rider's latest position (the last-seen time is the server's clock, in ms), then
+ * publish it for live tracking. The publish is not awaited and never throws: a failure is
+ * logged and the ping still succeeds.
+ */
 export async function updateRiderLocation(riderId, { lat, lng }) {
-  await locationStore.saveRiderLocation(riderId, lat, lng, Date.now());
+  const time = Date.now();
+  await locationStore.saveRiderLocation(riderId, lat, lng, time);
+  publishRiderPing(riderId, { lat, lng, time });
 }
 
 /** Whether the rider pinged less than RIDER_ONLINE_WINDOW_MS ago (server time). */
