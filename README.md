@@ -60,6 +60,43 @@ Without `PAYMENT_WEBHOOK_SECRET` the webhook answers 503. Without the Gemini var
 support answers from a fixed template. `EVAL_HOOKS_ENABLED=true` is refused when
 `NODE_ENV=production`.
 
+## API overview
+
+Full details, request bodies and examples are at `/docs`.
+
+| Group | Routes |
+|---|---|
+| `/api/users` (customer) | signup, login, refresh, logout, forgot / reset password, GET / PATCH `/me` |
+| `/api/admin` (admin) | the same auth routes (signup needs an admin login), GET / PATCH `/me`, GET `/users` (customers, paginated), GET `/riders/nearby`, GET `/orders/delays` |
+| `/api/restaurants` (restaurant) | the auth routes, GET `/me/orders` (own orders, newest first, `?status=&page=&limit=`) |
+| `/api/riders` (rider) | the auth routes, POST `/:id/location`, GET `/:id/offers`, POST `/:id/offers/:offerId/accept` and `/reject` |
+| `/api/orders` | POST `/` (customer), GET `/:id`, POST `/:id/status`, GET `/:id/track` (SSE) |
+| `/api/payments` | POST `/webhook` (signed, no login) |
+| `/api/support` | POST `/ask` (customer) |
+| `/api/eval` | POST `/actors`: creates test accounts with tokens. Only exists when `EVAL_HOOKS_ENABLED=true` |
+
+## Accounts and login
+
+- Four roles: CUSTOMER, RESTAURANT, RIDER and ADMIN, each with its own table and its own
+  routes. Signup always sets the role of its route group. Only an admin can create another admin
+  (the first one comes from `npm run create-admin`).
+- **Access token:** a JWT (HS256) holding the user id, role and session id, valid
+  `ACCESS_TOKEN_MINUTES` (default 90). Every request also checks in Redis that the session
+  still exists, so logout takes effect at once. Each login is a new session, so several devices
+  can be logged in at the same time.
+- **Refresh token:** a random token, not a JWT, valid `REFRESH_TOKEN_DAYS` (default 7). Only its
+  SHA-256 hash is stored. Each refresh returns a new pair. Reusing an old refresh token ends the
+  session (reuse detection).
+- **Password reset:** forgot-password always returns the same message, so it does not reveal
+  which emails exist. The reset token lasts 15 minutes and works once. A reset ends all of the
+  account's sessions. With no email service, the token is only printed to the server console
+  when `NODE_ENV=development`.
+- Passwords are hashed with bcrypt (12 rounds). A disabled restaurant or rider account cannot log
+  in (403) or refresh.
+- Access is checked per order: a customer sees only their own orders, a restaurant its own, and
+  a rider the orders assigned to them. An order the user may not see returns 404, the same as a
+  missing order.
+
 ## Order statuses
 
 `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, or `CANCELLED`. A new order is PLACED with
@@ -102,6 +139,11 @@ A READY order is offered to one rider at a time (nearest online rider with free 
 - **One job per order:** the dispatch job id is `dispatch-<orderId>`, so an order never has two
   retry chains.
 
+**Rider search:** when an order becomes READY, a BullMQ job looks for the nearest suitable rider
+within 5 km, then 8 km, then 12 km, waiting 3 s between tries and staying at 12 km until a rider
+is found. A rider who rejected or missed the order is skipped for it for 2 minutes. Disabled or
+full riders are never offered an order.
+
 `scripts/dispatch-race.js` checks this against a running server (see below).
 
 ## Accepting after 30 seconds
@@ -115,6 +157,41 @@ Every offer expires 30 seconds after it is created, measured with database time.
 - If that job could not be queued, a sweep every 10 s re-queues READY orders that have no rider
   and no live offer.
 - Repeating an accept that already succeeded returns 200 with the order.
+
+## Payment webhook
+
+`POST /api/payments/webhook` stands in for a payment provider (mocked).
+
+- **Signature:** header `X-Payment-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
+  "<t>.<raw body>">`, using `PAYMENT_WEBHOOK_SECRET`. A missing or wrong signature, or a `t`
+  more than 5 minutes away from the server time, returns 401 and changes nothing.
+- **Safe to repeat:** the provider's event id is the primary key, so the same event again returns
+  200 with `duplicate: true` and changes nothing.
+- **Checks:** the amount must equal the order total, and the order must still be unpaid (else
+  409). A payment for an already cancelled order is stored and refunded at once.
+- A successful payment sets payment to PAID; the order stays PLACED until the restaurant
+  accepts it.
+
+## Admin delay view
+
+`GET /api/admin/orders/delays` checks every unfinished order (up to 1000) and returns a count per
+delay reason plus the late orders, those longest in their stage first. The rules live in
+`src/services/order-delay.rules.js`, use database time, and the first match wins:
+
+| Reason | When |
+|---|---|
+| `PAYMENT_PENDING` | PLACED and unpaid for more than 5 min |
+| `RESTAURANT_NOT_ACCEPTED` | PLACED, paid more than 5 min ago |
+| `KITCHEN_DELAY` | ACCEPTED for more than 20 min |
+| `NO_RIDER_AVAILABLE` | READY with no rider for more than 2 min |
+| `RIDER_OFFLINE` | READY or PICKED_UP, and the rider has not pinged for 60 s |
+| `RIDER_LATE_TO_PICKUP` | READY, rider assigned more than 10 min ago |
+| `DELIVERY_DELAY` | PICKED_UP for longer than the expected trip time + 10 min |
+| `NOT_LATE` | none of the above |
+
+The same facts (status, rider distance, ETA, delay reason) are used by AI support.
+`GET /api/admin/riders/nearby?lat=&lng=&radiusKm=` lists online riders near a point (default
+5 km, at most 20 km, at most 100 riders), read from Redis only.
 
 ## How location writes scale
 
@@ -168,6 +245,25 @@ factor, at 20 km/h, rounded up, at least 1 minute.
 - **Limits:** low temperature (0.2), at most 3 Gemini calls and 60 seconds per question.
 
 The contradiction check only looks for those three words; other wrong wording would not be caught.
+
+## Requests, errors and startup
+
+- **Validation:** every body, URL parameter, query string and required header is checked with Zod.
+  A bad value returns 400 with a list of the problems. Unknown body fields are removed (for
+  example, a client cannot set an order's total or status).
+- **One error format** for every error:
+  `{"error": {"code": "ERROR_CODE", "message": "...", "details": {}}}` (`details` only when
+  there is something to show). No stack traces. A database or Redis outage returns 503.
+- JSON bodies are limited to 100 kB. CORS allows `CORS_ORIGIN`.
+- **Startup:** the environment variables are validated first, and the server exits with a clear
+  message if one is wrong. It then connects to PostgreSQL (exits on failure) and Redis (keeps
+  retrying in the background), starts the cleanup job and the dispatch worker, and listens on
+  `PORT`.
+- **Graceful shutdown** (SIGINT or SIGTERM): it refuses new tracking streams (503), ends the open
+  ones, stops taking HTTP requests, lets running dispatch jobs finish, then closes PostgreSQL and
+  Redis. A timer forces the exit if something hangs.
+- **Redis per module:** auth data can use a separate Redis via `AUTH_REDIS_URL`; everything else
+  uses `REDIS_URL`.
 
 ## Scripts
 
